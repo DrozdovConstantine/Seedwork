@@ -128,6 +128,37 @@ public sealed class PipelineRegistry
 /// <summary>Выполняет сгенерированную цепочку с результатом.</summary>
 public static class PipelineInvoker
 {
+    /// <summary>Выполняет заранее сопоставленные шагам функции разрешения в заданном scope.</summary>
+    public static Task<TResponse> InvokeResolvedAsync<TRequest, TResponse>(TRequest request, CancellationToken cancellationToken,
+        IReadOnlyList<Func<IServiceProvider, IUseCaseStep<TRequest, TResponse>>> resolvers, IServiceProvider services,
+        Func<TRequest, CancellationToken, Task<TResponse>> execute)
+        => new ResolvedExecution<TRequest, TResponse>(request, cancellationToken, resolvers, services, execute).Run(0);
+
+    private sealed class ResolvedExecution<TRequest, TResponse>(TRequest request, CancellationToken cancellationToken,
+        IReadOnlyList<Func<IServiceProvider, IUseCaseStep<TRequest, TResponse>>> resolvers, IServiceProvider services,
+        Func<TRequest, CancellationToken, Task<TResponse>> execute)
+    {
+        public Task<TResponse> Run(int index)
+        {
+            if (index == resolvers.Count) return execute(request, cancellationToken);
+            var step = resolvers[index](services);
+            var continuation = new ResolvedContinuation<TRequest, TResponse>(this, index + 1);
+            return step.InvokeAsync(request, cancellationToken, continuation.Next);
+        }
+    }
+
+    private sealed class ResolvedContinuation<TRequest, TResponse>(ResolvedExecution<TRequest, TResponse> execution, int nextIndex)
+    {
+        private int _called;
+
+        public Task<TResponse> Next()
+        {
+            if (Interlocked.Exchange(ref _called, 1) != 0)
+                throw new InvalidOperationException("Pipeline next can only be called once.");
+            return execution.Run(nextIndex);
+        }
+    }
+
     /// <summary>Выполняет шаги по порядку и затем обработчик сценария.</summary>
     public static Task<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, CancellationToken cancellationToken,
         IReadOnlyList<Type> steps, Func<Type, IUseCaseStep<TRequest, TResponse>> resolve,

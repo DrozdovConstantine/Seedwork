@@ -58,6 +58,10 @@ var result = await scope.ServiceProvider.GetRequiredService<IUseCase<Greet, stri
 
 `cancellation.Token` здесь — токен вызывающего кода. Обработчики и шаги
 регистрируются как `scoped`; создавайте scope для каждой операции вне веб-хоста.
+Шаг разрешается из текущего scope, когда выполнение до него доходит. При
+досрочном завершении последующие шаги не разрешаются. Если приложение
+переопределяет регистрацию шага как `transient`, DI создаёт экземпляр при
+каждом его разрешении.
 Генератор создаёт метод после анализа исходников проекта. Если IDE ещё не
 показывает `AddSeedWorkApplication()`, выполните сборку проекта.
 
@@ -92,7 +96,7 @@ authorize: FailGreeting
 Caught: sample failure
 ```
 
-Полный код расположен в [samples/Application](../../samples/Application/Program.cs).
+Полный код расположен в [samples/Application](https://github.com/DrozdovConstantine/Seedwork/blob/master/samples/Application/Program.cs).
 Его классы запросов, обработчиков, шагов и конфигурации находятся в одном проекте,
 который вызывает сгенерированный метод регистрации.
 
@@ -227,8 +231,11 @@ public sealed class CachedGreetingStep : IUseCaseStep<SkipGreeting, string>
 
 Для сценария с `Unit` шаг досрочно завершает работу, возвращая
 `Unit.CompletedTask` без вызова `next`.
-Если шаг вызывает `next`, он может сделать это **один раз**; повторный вызов
-приводит к `InvalidOperationException`. При исключении из обработчика исходное
+Шаг может вызвать `next` **не более одного раза**. Повторный вызов приводит к
+`InvalidOperationException`, даже если первый ещё выполняется, завершился
+исключением или был отменён.
+
+При исключении из обработчика исходное
 исключение проходит через pipeline без преобразования в `Result`. Строка
 `exit: FailGreeting` не появляется, потому что `TraceStep` не получил
 успешный ответ от `next`.
@@ -268,7 +275,7 @@ app.Run();
 ```
 
 Фрагмент регистрации и endpoint компилируется в
-[MinimalApiSnippet.cs](../../samples/Application/MinimalApiSnippet.cs) запускаемого
+[MinimalApiSnippet.cs](https://github.com/DrozdovConstantine/Seedwork/blob/master/samples/Application/MinimalApiSnippet.cs) запускаемого
 примера; консольный запуск не поднимает HTTP-сервер. Типы `Greet`, `GreetHandler`,
 `IGreetingPort` и `GreetingPort` определены в том же проекте примера. Правила
 HTTP-ответов и обработки исключений остаются в веб-сервисе.
@@ -295,7 +302,8 @@ HTTP-ответов и обработки исключений остаются 
 `SeedWork.Application.Generators` — генератор для `netstandard2.0`. При прямой
 ссылке на проекты пример и тесты подключают генератор как analyzer; тесты также
 подключают его как библиотеку для проверки диагностик. Пользователю NuGet нужна
-одна ссылка на пакет, который содержит обе сборки.
+одна ссылка на пакет. В нём runtime находится в `lib/net11.0`, генератор — в
+`analyzers/dotnet/cs`, а этот README входит в состав пакета.
 
 ```shell
 dotnet test SeedWork.slnx -c Release

@@ -86,38 +86,53 @@ public sealed class ApplicationGenerator : ISourceGenerator
             source.Append("        global::Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped(services, typeof(").Append(Name(handler)).AppendLine("));");
         for (var i = 0; i < handlers.Count; i++)
         {
-            source.Append("        global::Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped<").Append(Name(handlers[i].Contract)).Append(">(services, sp => new Wrapper").Append(i).Append("((").Append(Name(handlers[i].Type)).Append(")global::Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService(sp, typeof(").Append(Name(handlers[i].Type)).Append(")), registry, sp));").AppendLine();
+            source.Append("        var resolvers").Append(i).Append(" = Wrapper").Append(i).AppendLine(".Bind(registry);");
+            source.Append("        global::Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddScoped<").Append(Name(handlers[i].Contract)).Append(">(services, sp => new Wrapper").Append(i).Append("((").Append(Name(handlers[i].Type)).Append(")global::Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService(sp, typeof(").Append(Name(handlers[i].Type)).Append(")), resolvers").Append(i).AppendLine(", sp));");
         }
         source.AppendLine("        return services;");
         source.AppendLine("    }");
-        for (var i = 0; i < handlers.Count; i++) EmitWrapper(source, handlers[i], applicable[i], i);
+        for (var i = 0; i < handlers.Count; i++)
+        {
+            EmitWrapper(source, handlers[i], applicable[i], i);
+        }
         source.AppendLine("}");
         context.AddSource("SeedWorkApplication.g.cs", SourceText.From(source.ToString(), Encoding.UTF8));
     }
 
-    private static void EmitWrapper(StringBuilder source, (INamedTypeSymbol Type, INamedTypeSymbol Contract) handler, INamedTypeSymbol[] steps, int index)
+    private static void EmitWrapper(StringBuilder source, (INamedTypeSymbol Type, INamedTypeSymbol Contract) handler,
+        INamedTypeSymbol[] steps, int index)
     {
         var c = handler.Contract;
         var req = Name(c.TypeArguments[0]);
         var response = Name(c.TypeArguments[1]);
         var stepContract = $"global::SeedWork.Application.IUseCaseStep<{req}, {response}>";
-        source.Append("    private sealed class Wrapper").Append(index).Append(" : ").Append(Name(c)).AppendLine();
+        var wrapperName = "Wrapper" + index;
+        source.Append("    private sealed class ").Append(wrapperName).Append(" : ").Append(Name(c)).AppendLine();
         source.AppendLine("    {");
         source.Append("        private readonly ").Append(Name(handler.Type)).AppendLine(" _handler;");
-        source.AppendLine("        private readonly global::SeedWork.Application.PipelineRegistry _registry;");
+        var resolver = $"global::System.Func<global::System.IServiceProvider, {stepContract}>";
+        source.Append("        private readonly ").Append(resolver).AppendLine("[] _resolvers;");
+        source.Append("        private readonly global::System.Func<").Append(req).Append(", global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<").Append(response).AppendLine(">>? _execute;");
         source.AppendLine("        private readonly global::System.IServiceProvider _services;");
-        source.Append("        public Wrapper").Append(index).Append("(").Append(Name(handler.Type)).Append(" handler, global::SeedWork.Application.PipelineRegistry registry, global::System.IServiceProvider services)").AppendLine();
-        source.AppendLine("        { _handler = handler; _registry = registry; _services = services; }");
+        source.Append("        public ").Append(wrapperName).Append("(").Append(Name(handler.Type)).Append(" handler, ").Append(resolver).AppendLine("[] resolvers, global::System.IServiceProvider services)");
+        source.Append("        { _handler = handler; _resolvers = resolvers; _services = services; _execute = resolvers.Length == 0 ? null : ((").Append(Name(c)).AppendLine(")handler).ExecuteAsync; }");
+        source.Append("        public static ").Append(resolver).AppendLine("[] Bind(global::SeedWork.Application.PipelineRegistry registry)");
+        source.AppendLine("        {");
+        source.Append("            var steps = registry.GetSteps<").Append(req).Append(", ").Append(response).AppendLine(">();");
+        source.Append("            if (steps.Count == 0) return global::System.Array.Empty<").Append(resolver).AppendLine(">();");
+        source.Append("            var resolvers = new ").Append(resolver).AppendLine("[steps.Count];");
+        source.AppendLine("            for (var i = 0; i < steps.Count; i++) resolvers[i] = BindStep(steps[i]);");
+        source.AppendLine("            return resolvers;");
+        source.AppendLine("        }");
         source.Append("        public global::System.Threading.Tasks.Task<").Append(response).Append("> ExecuteAsync(").Append(req).Append(" request, global::System.Threading.CancellationToken cancellationToken = default)").AppendLine();
-        source.Append("            => global::SeedWork.Application.PipelineInvoker.InvokeAsync<").Append(req).Append(", ").Append(response);
-        source.Append(">(request, cancellationToken, _registry.GetSteps<").Append(req).Append(", ").Append(response);
-        source.Append(">(), Resolve, ((").Append(Name(c)).AppendLine(")_handler).ExecuteAsync);");
-        source.Append("        private ").Append(stepContract).AppendLine(" Resolve(global::System.Type type)");
+        source.Append("            => _resolvers.Length == 0 ? ((").Append(Name(c)).AppendLine(")_handler).ExecuteAsync(request, cancellationToken)");
+        source.Append("                : global::SeedWork.Application.PipelineInvoker.InvokeResolvedAsync<").Append(req).Append(", ").Append(response).AppendLine(">(request, cancellationToken, _resolvers, _services, _execute!);");
+        source.Append("        private static ").Append(resolver).AppendLine(" BindStep(global::System.Type type)");
         source.AppendLine("        {");
         foreach (var step in steps)
         {
             var closed = ClosedName(step, c);
-            source.Append("            if (type == typeof(").Append(OpenName(step)).Append(")) return (").Append(stepContract).Append(")global::Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService(_services, typeof(").Append(closed).AppendLine("));");
+            source.Append("            if (type == typeof(").Append(OpenName(step)).Append(")) return static services => (").Append(stepContract).Append(")global::Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService(services, typeof(").Append(closed).AppendLine("));");
         }
         source.AppendLine("            throw new global::System.InvalidOperationException($\"Unknown pipeline step '{type}'.\");");
         source.AppendLine("        }");
