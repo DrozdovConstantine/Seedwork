@@ -31,13 +31,15 @@ internal sealed record KafkaEndpoint(string Name, string Topic, string Group,
     Func<TransportMessage, ConsumerDispatcher, CancellationToken, Task<ConsumerFailure?>> Dispatch);
 
 /// <summary>Описывает topics, маршруты публикации и consumer groups одного подключения Kafka.</summary>
-public sealed class KafkaBuilder
+public sealed class KafkaBuilder : IConventionPublisherConfiguration, IConventionConsumerConfiguration
 {
     internal KafkaOptions Options { get; } = new();
     internal Dictionary<string, string>? ClientProperties { get; private set; }
     internal Dictionary<string, KafkaTopic> Topics { get; } = new(StringComparer.Ordinal);
     internal List<KafkaEndpoint> Endpoints { get; } = [];
     private readonly List<KafkaConsumerOptions> _consumerTopology = [];
+    private string? _serviceId;
+    private bool _conventionConfigured;
     private readonly MessagingBuilder _messaging;
     private readonly string _name;
     private readonly HashSet<(Type Consumer, Type Message)> _registeredConsumers = [];
@@ -47,6 +49,20 @@ public sealed class KafkaBuilder
     internal bool HasPublishRoutes => _routeTopics.Count != 0;
     internal KafkaBuilder(MessagingBuilder messaging, string name) => (_messaging, _name) = (messaging, name);
 
+    /// <summary>Задаёт идентификатор сервиса для подписок этого подключения.</summary>
+    public KafkaBuilder UseServiceId(string serviceId)
+    {
+        _messaging.EnsureConnectionRegistrationPhase();
+        ConsumerDiscovery.ValidateServiceId(serviceId);
+        if (_serviceId is not null || _conventionConfigured) throw new InvalidOperationException("Connection service ID is already configured or consumers have been registered.");
+        _serviceId = serviceId;
+        return this;
+    }
+
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    void IConventionConsumerConfiguration.AddConsumersByConvention(Assembly assembly, Func<Type, bool>? consumerFilter)
+        => AddConsumersByConvention(assembly, consumerFilter: consumerFilter);
     /// <summary>Задаёт параметры клиентов Kafka и режим управления топологией.</summary>
     public KafkaBuilder Configure(Action<KafkaOptions> configure) { configure(Options); return this; }
     /// <summary>Описывает topic с ожидаемым числом партиций и реплик; существующие параметры автоматически не меняются.</summary>
@@ -68,6 +84,8 @@ public sealed class KafkaBuilder
         return this;
     }
 
+    void IConventionPublisherConfiguration.PublishByConvention<TMessage>() => Publish<TMessage>();
+
     /// <summary>Регистрирует публикацию в topic, названный по типу сообщения.</summary>
     public KafkaBuilder Publish<T>(int partitions = 1, short replicationFactor = 1) where T : class
     {
@@ -77,7 +95,16 @@ public sealed class KafkaBuilder
         return Publish<T>($"{_name}/{ConsumerDiscovery.ContractName(typeof(T))}", name);
     }
 
-    /// <summary>Регистрирует обработчики по соглашению; ID сервиса является consumer group.</summary>
+    /// <summary>Регистрирует консумеры с общим идентификатором сервиса.</summary>
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    public KafkaBuilder AddConsumersByConvention(Assembly assembly, int partitions = 1, short replicationFactor = 1, Func<Type, bool>? consumerFilter = null)
+    {
+        _messaging.EnsureRegistrationPhase(true);
+        return AddConsumersByConvention(assembly, _serviceId ?? _messaging.GetRequiredServiceId(), partitions, replicationFactor, consumerFilter);
+    }
+
+    /// <summary>Регистрирует обработчики по соглашению, формируя consumer group из ID сервиса и типа обработчика.</summary>
     [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
     [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
     public KafkaBuilder AddConsumersByConvention(Assembly assembly, string serviceId, int partitions = 1, short replicationFactor = 1, Func<Type, bool>? consumerFilter = null)
@@ -85,6 +112,7 @@ public sealed class KafkaBuilder
         _messaging.EnsureRegistrationPhase(true);
         ArgumentNullException.ThrowIfNull(assembly);
         ConsumerDiscovery.ValidateServiceId(serviceId);
+        _conventionConfigured = true;
         foreach (var registration in ConsumerDiscovery.FindConsumers(assembly))
         {
             if (consumerFilter is not null && !consumerFilter(registration.Consumer)) continue;

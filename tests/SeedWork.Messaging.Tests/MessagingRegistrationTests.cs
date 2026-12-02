@@ -83,6 +83,83 @@ public sealed class MessagingRegistrationTests
     }
 
     [Fact]
+    public void ConventionPublishing_RejectsUnknownConnectionMarker()
+    {
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus => bus.AddRabbitMq<Orders>(rabbit => rabbit.Configure(ConfigureRabbit)));
+
+        var exception = Assert.Throws<InvalidOperationException>(() => services.AddMessagePublishing(bus =>
+            bus.Publish<Archive, ConventionEvent>()));
+
+        Assert.Contains(nameof(Archive), exception.Message);
+        Assert.Contains("not registered", exception.Message);
+    }
+
+    [Fact]
+    public void ConventionPublishing_RejectsConsumerRegistrationPhase()
+    {
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus => bus.AddKafka<Events>(kafka => kafka.Configure(ConfigureKafka)));
+
+        var exception = Assert.Throws<InvalidOperationException>(() => services.AddMessageConsumers(bus =>
+            bus.Publish<Events, ConventionEvent>()));
+
+        Assert.Contains("AddMessagePublishing", exception.Message);
+    }
+
+    [Fact]
+    public void ConventionPublishing_RejectsConnectionWithoutConventions()
+    {
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus => bus.AddTypedConnection<Archive>(new object()));
+
+        var exception = Assert.Throws<InvalidOperationException>(() => services.AddMessagePublishing(bus =>
+            bus.Publish<Archive, ConventionEvent>()));
+
+        Assert.Contains(nameof(Archive), exception.Message);
+        Assert.Contains("does not support convention publishing", exception.Message);
+    }
+
+    [Fact]
+    public async Task ConventionPublishing_UsesBrokerDefaultsAndKeepsRoutesSeparateByMarker()
+    {
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus =>
+            {
+                bus.AddRabbitMq<Orders>(rabbit => rabbit.Configure(ConfigureRabbit));
+                bus.AddKafka<Events>(kafka => kafka.Configure(ConfigureKafka));
+            })
+            .AddMessagePublishing(bus =>
+            {
+                bus.Publish<Orders, ConventionEvent>();
+                bus.Publish<Events, ConventionEvent>();
+            });
+        await using var provider = services.BuildServiceProvider();
+        var bus = provider.GetRequiredService<MessagingBuilder>();
+        var routes = Assert.IsAssignableFrom<IDictionary>(Read(bus, "Routes"));
+        var contract = typeof(ConventionEvent).FullName!;
+        var rabbitRouteName = MessagingBuilder.ConventionRoute<Orders, ConventionEvent>();
+        var kafkaRouteName = MessagingBuilder.ConventionRoute<Events, ConventionEvent>();
+
+        Assert.Equal(2, routes.Count);
+        Assert.Equal(new MessageRoute(typeof(Orders).AssemblyQualifiedName!, rabbitRouteName, typeof(ConventionEvent)),
+            Assert.IsType<MessageRoute>(routes[rabbitRouteName]));
+        Assert.Equal(new MessageRoute(typeof(Events).AssemblyQualifiedName!, contract, typeof(ConventionEvent)),
+            Assert.IsType<MessageRoute>(routes[kafkaRouteName]));
+        var rabbitRoutes = Assert.IsAssignableFrom<IDictionary>(Read(bus.Connection<Orders, RabbitMqBuilder>(), "Routes"));
+        Assert.Equal(contract, Read(rabbitRoutes[rabbitRouteName]!, "Exchange"));
+        Assert.Equal(contract, Read(rabbitRoutes[rabbitRouteName]!, "RoutingKey"));
+        var kafkaTopics = Assert.IsAssignableFrom<IDictionary>(Read(bus.Connection<Events, KafkaBuilder>(), "Topics"));
+        Assert.Equal(1, Read(kafkaTopics[contract]!, "Partitions"));
+        Assert.Equal((short)1, Read(kafkaTopics[contract]!, "ReplicationFactor"));
+
+        var publisher = provider.GetRequiredService<IMessagePublisher>();
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await publisher.PublishAsync(new ConventionEvent("payload")));
+        Assert.Contains("Specify a route explicitly", exception.Message);
+    }
+
+    [Fact]
     public async Task PublishWithAmbiguousType_RequiresExplicitRouteAndUsesSelectedConnection()
     {
         var orders = new RecordingTransport("orders");
@@ -144,7 +221,7 @@ public sealed class MessagingRegistrationTests
                 r.Configure(ConfigureRabbit);
                 publishBuilder = r;
             }))
-            .AddMessagePublishing(b => b.Connection<Orders, RabbitMqBuilder>().Publish<ConventionEvent>());
+            .AddMessagePublishing(b => b.Publish<Orders, ConventionEvent>());
         await using var publisherProvider = publishers.BuildServiceProvider();
         Assert.Single(publisherProvider.GetServices<IMessageTransport>());
         Assert.Empty(Assert.IsAssignableFrom<IEnumerable>(Read(publishBuilder!, "Endpoints")).Cast<object>());
@@ -332,6 +409,357 @@ public sealed class MessagingRegistrationTests
         await hosted.StopAsync(CancellationToken.None);
     }
 
+    [Theory]
+    [InlineData(false, "billing")]
+    [InlineData(true, "billing-override")]
+    public async Task ConventionConsumers_ShareServiceIdAcrossConnectionsAndKeepExplicitOverrides(
+        bool useOverride,
+        string expectedServiceId)
+    {
+        var consumer = CreateIsolatedConsumer(includeSecond: true);
+        bool Filter(Type type) => type == consumer;
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus =>
+            {
+                bus.UseServiceId("billing");
+                bus.AddRabbitMq<Orders>(rabbit => rabbit.Configure(ConfigureRabbit));
+                bus.AddKafka<Events>(kafka => kafka.Configure(ConfigureKafka));
+            })
+            .AddMessageConsumers(bus =>
+            {
+                var rabbit = bus.Connection<Orders, RabbitMqBuilder>();
+                var kafka = bus.Connection<Events, KafkaBuilder>();
+                if (useOverride)
+                {
+                    rabbit.AddConsumersByConvention(consumer.Assembly, expectedServiceId, consumerFilter: Filter);
+                    kafka.AddConsumersByConvention(consumer.Assembly, expectedServiceId, 2, 1, consumerFilter: Filter);
+                }
+                else
+                {
+                    rabbit.AddConsumersByConvention(consumer.Assembly, consumerFilter: Filter);
+                    kafka.AddConsumersByConvention(consumer.Assembly, partitions: 2, consumerFilter: Filter);
+                }
+            });
+
+        await using var provider = services.BuildServiceProvider();
+        var bus = provider.GetRequiredService<MessagingBuilder>();
+        var rabbitEndpoint = Endpoint(bus.Connection<Orders, RabbitMqBuilder>());
+        var kafka = bus.Connection<Events, KafkaBuilder>();
+        var kafkaEndpoint = Endpoint(kafka);
+        var contract = typeof(ConventionEvent).FullName!;
+        var consumerName = consumer.FullName!;
+
+        Assert.Equal(contract, Read(rabbitEndpoint, "Exchange"));
+        Assert.Equal(contract, Read(rabbitEndpoint, "BindingKey"));
+        Assert.Equal($"{expectedServiceId}.{consumerName.Length}.{consumerName}.{contract}", Read(rabbitEndpoint, "Queue"));
+        Assert.Equal(contract, Read(kafkaEndpoint, "Topic"));
+        Assert.Equal($"{expectedServiceId}.{consumerName}", Read(kafkaEndpoint, "Group"));
+        var kafkaTopics = Assert.IsAssignableFrom<IDictionary>(Read(kafka, "Topics"));
+        Assert.Equal(2, Read(kafkaTopics[contract]!, "Partitions"));
+        Assert.Equal((short)1, Read(kafkaTopics[contract]!, "ReplicationFactor"));
+        using var scope = provider.CreateScope();
+        Assert.IsType(consumer, scope.ServiceProvider.GetRequiredService(consumer));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConventionConsumers_ReportMissingSharedServiceId(bool kafka)
+    {
+        var consumer = CreateIsolatedConsumer();
+        var services = new ServiceCollection().AddMessagingConnections(bus =>
+        {
+            bus.AddRabbitMq<Orders>(rabbit => rabbit.Configure(ConfigureRabbit));
+            bus.AddKafka<Events>(builder => builder.Configure(ConfigureKafka));
+        });
+
+        var exception = Assert.Throws<InvalidOperationException>(() => services.AddMessageConsumers(bus =>
+        {
+            if (kafka) bus.Connection<Events, KafkaBuilder>().AddConsumersByConvention(consumer.Assembly);
+            else bus.Connection<Orders, RabbitMqBuilder>().AddConsumersByConvention(consumer.Assembly);
+        }));
+
+        Assert.Contains("UseServiceId", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConventionConsumers_RejectWrongPhaseBeforeCheckingServiceId(bool kafka)
+    {
+        var consumer = CreateIsolatedConsumer();
+        var services = new ServiceCollection().AddMessagingConnections(bus =>
+        {
+            bus.AddRabbitMq<Orders>(rabbit => rabbit.Configure(ConfigureRabbit));
+            bus.AddKafka<Events>(builder => builder.Configure(ConfigureKafka));
+        });
+
+        var exception = Assert.Throws<InvalidOperationException>(() => services.AddMessagePublishing(bus =>
+        {
+            if (kafka) bus.Connection<Events, KafkaBuilder>().AddConsumersByConvention(consumer.Assembly);
+            else bus.Connection<Orders, RabbitMqBuilder>().AddConsumersByConvention(consumer.Assembly);
+        }));
+
+        Assert.Contains("AddMessageConsumers", exception.Message);
+        Assert.DoesNotContain("UseServiceId", exception.Message);
+    }
+
+    [Fact]
+    public void SharedServiceId_OnlyAllowsConnectionRegistrationPhase()
+    {
+        MessagingBuilder? messaging = null;
+        var services = new ServiceCollection().AddMessagingConnections(bus => messaging = bus);
+
+        var afterConnections = Assert.Throws<InvalidOperationException>(() => messaging!.UseServiceId("billing"));
+        var inPublishing = Assert.Throws<InvalidOperationException>(() =>
+            services.AddMessagePublishing(bus => bus.UseServiceId("billing")));
+        var inConsumers = Assert.Throws<InvalidOperationException>(() =>
+            services.AddMessageConsumers(bus => bus.UseServiceId("billing")));
+
+        Assert.Contains("AddMessagingConnections", afterConnections.Message);
+        Assert.Contains("AddMessagingConnections", inPublishing.Message);
+        Assert.Contains("AddMessagingConnections", inConsumers.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedMessagingRegistration_RestoresConnectionsPhaseAfterSuccessAndFailure(bool fail)
+    {
+        var consumer = CreateIsolatedConsumer();
+        var services = new ServiceCollection();
+        services.AddMessagingConnections(bus =>
+        {
+            bus.AddRabbitMq<Orders>(rabbit => rabbit.Configure(ConfigureRabbit));
+            if (fail)
+            {
+                var failure = new InvalidOperationException("Failed to configure consumers.");
+                var actual = Assert.Throws<InvalidOperationException>(() => services.AddMessageConsumers(_ => throw failure));
+                Assert.Same(failure, actual);
+            }
+            else
+            {
+                services.AddMessagePublishing(publishing => publishing.Publish<Orders, ConventionEvent>());
+            }
+            bus.UseServiceId("billing");
+        });
+
+        services.AddMessageConsumers(bus => bus.Connection<Orders, RabbitMqBuilder>()
+            .AddConsumersByConvention(consumer.Assembly));
+
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        Assert.IsType(consumer, scope.ServiceProvider.GetRequiredService(consumer));
+    }
+
+    [Theory]
+    [InlineData("  ")]
+    [InlineData("billing.api")]
+    public void SharedServiceId_RejectsInvalidValues(string serviceId)
+    {
+        Assert.Throws<ArgumentException>("serviceId", () => new ServiceCollection()
+            .AddMessagingConnections(bus => bus.UseServiceId(serviceId)));
+    }
+
+    [Fact]
+    public void SharedServiceId_RejectsChangingConfiguredValue()
+    {
+        Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddMessagingConnections(bus =>
+        {
+            bus.UseServiceId("billing");
+            bus.UseServiceId("notifications");
+        }));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConventionAssemblyRegistration_PrefersConnectionServiceIdAndFallsBackToSharedId(bool configureSharedId)
+    {
+        var consumer = CreateIsolatedConsumer();
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus =>
+            {
+                if (configureSharedId) bus.UseServiceId("billing");
+                bus.AddRabbitMq<Orders>(rabbit =>
+                {
+                    rabbit.Configure(ConfigureRabbit);
+                    rabbit.UseServiceId("rabbit-billing");
+                });
+                bus.AddRabbitMq<Archive>(rabbit => rabbit.Configure(ConfigureRabbit));
+                bus.AddKafka<Events>(kafka =>
+                {
+                    kafka.Configure(ConfigureKafka);
+                    kafka.UseServiceId("kafka-billing");
+                });
+            })
+            .AddMessageConsumers(bus =>
+            {
+                bus.AddConsumersFromAssembliesByConvention<Orders>([consumer.Assembly]);
+                bus.AddConsumersFromAssembliesByConvention<Events>([consumer.Assembly]);
+                if (configureSharedId) bus.AddConsumersFromAssembliesByConvention<Archive>([consumer.Assembly]);
+            });
+
+        await using var provider = services.BuildServiceProvider();
+        var bus = provider.GetRequiredService<MessagingBuilder>();
+        var rabbit = Endpoint(bus.Connection<Orders, RabbitMqBuilder>());
+        var kafka = bus.Connection<Events, KafkaBuilder>();
+        var kafkaEndpoint = Endpoint(kafka);
+        var contract = typeof(ConventionEvent).FullName!;
+        var consumerName = consumer.FullName!;
+        var suffix = $"{consumerName.Length}.{consumerName}.{contract}";
+
+        Assert.Equal($"rabbit-billing.{suffix}", Read(rabbit, "Queue"));
+        Assert.Equal(contract, Read(rabbit, "Exchange"));
+        Assert.Equal(contract, Read(rabbit, "BindingKey"));
+        Assert.Equal($"kafka-billing.{consumerName}", Read(kafkaEndpoint, "Group"));
+        Assert.Equal(contract, Read(kafkaEndpoint, "Topic"));
+        var topic = Assert.IsAssignableFrom<IDictionary>(Read(kafka, "Topics"))[contract]!;
+        Assert.Equal(1, Read(topic, "Partitions"));
+        Assert.Equal((short)1, Read(topic, "ReplicationFactor"));
+        if (configureSharedId)
+            Assert.Equal($"billing.{suffix}", Read(Endpoint(bus.Connection<Archive, RabbitMqBuilder>()), "Queue"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConventionAssemblyRegistration_ScansDistinctAssembliesOnceAndAppliesFilter(bool kafka)
+    {
+        var first = CreateIsolatedConsumer(includeSecond: true);
+        var second = CreateIsolatedConsumer(consumerName: "IndependentConsumer");
+        var excluded = first.Assembly.GetType("OtherConsumer", throwOnError: true)!;
+        var inspected = new List<Type>();
+        bool Include(Type type)
+        {
+            inspected.Add(type);
+            return type != excluded;
+        }
+
+        var services = new ServiceCollection()
+            .AddMessagingConnections(bus =>
+            {
+                bus.UseServiceId("billing");
+                if (kafka) bus.AddKafka<Events>(connection => connection.Configure(ConfigureKafka));
+                else bus.AddRabbitMq<Orders>(connection => connection.Configure(ConfigureRabbit));
+            })
+            .AddMessageConsumers(bus =>
+            {
+                var assemblies = new[] { first.Assembly, second.Assembly, first.Assembly };
+                if (kafka) bus.AddConsumersFromAssembliesByConvention<Events>(assemblies, consumerFilter: Include);
+                else bus.AddConsumersFromAssembliesByConvention<Orders>(assemblies, consumerFilter: Include);
+            });
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        Assert.Equal(3, inspected.Count);
+        Assert.Contains(first, inspected);
+        Assert.Contains(second, inspected);
+        Assert.Contains(excluded, inspected);
+        Assert.IsType(first, scope.ServiceProvider.GetRequiredService(first));
+        Assert.IsType(second, scope.ServiceProvider.GetRequiredService(second));
+        Assert.Null(scope.ServiceProvider.GetService(excluded));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConventionAssemblyRegistration_RejectsConflictingEndpointsFromDistinctAssemblies(bool kafka)
+    {
+        var first = CreateIsolatedConsumer();
+        var second = CreateIsolatedConsumer();
+        var services = new ServiceCollection().AddMessagingConnections(bus =>
+        {
+            bus.UseServiceId("billing");
+            if (kafka) bus.AddKafka<Events>(connection => connection.Configure(ConfigureKafka));
+            else bus.AddRabbitMq<Orders>(connection => connection.Configure(ConfigureRabbit));
+        });
+
+        var error = Assert.Throws<ArgumentException>(() => services.AddMessageConsumers(bus =>
+        {
+            if (kafka) bus.AddConsumersFromAssembliesByConvention<Events>([first.Assembly, second.Assembly]);
+            else bus.AddConsumersFromAssembliesByConvention<Orders>([first.Assembly, second.Assembly]);
+        }));
+
+        Assert.Contains("Duplicate endpoint", error.Message);
+        Assert.Contains("DiscoveredConsumer", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConventionAssemblyRegistration_ReportsMissingIdAndChecksPhaseFirst(bool kafka)
+    {
+        var consumer = CreateIsolatedConsumer();
+        var services = new ServiceCollection().AddMessagingConnections(bus =>
+        {
+            if (kafka) bus.AddKafka<Events>(connection => connection.Configure(ConfigureKafka));
+            else bus.AddRabbitMq<Orders>(connection => connection.Configure(ConfigureRabbit));
+        });
+        void Register(MessagingBuilder bus)
+        {
+            if (kafka) bus.AddConsumersFromAssembliesByConvention<Events>([consumer.Assembly]);
+            else bus.AddConsumersFromAssembliesByConvention<Orders>([consumer.Assembly]);
+        }
+
+        var phaseError = Assert.Throws<InvalidOperationException>(() => services.AddMessagePublishing(Register));
+        var idError = Assert.Throws<InvalidOperationException>(() => services.AddMessageConsumers(Register));
+
+        Assert.Contains("AddMessageConsumers", phaseError.Message);
+        Assert.Contains("UseServiceId", idError.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConnectionServiceId_OnlyAllowsConnectionRegistrationPhase(bool kafka)
+    {
+        var services = new ServiceCollection().AddMessagingConnections(bus =>
+        {
+            if (kafka) bus.AddKafka<Events>(connection => connection.Configure(ConfigureKafka));
+            else bus.AddRabbitMq<Orders>(connection => connection.Configure(ConfigureRabbit));
+        });
+        void SetServiceId(MessagingBuilder bus)
+        {
+            if (kafka) bus.Connection<Events, KafkaBuilder>().UseServiceId("billing");
+            else bus.Connection<Orders, RabbitMqBuilder>().UseServiceId("billing");
+        }
+
+        var inPublishing = Assert.Throws<InvalidOperationException>(() => services.AddMessagePublishing(SetServiceId));
+        var inConsumers = Assert.Throws<InvalidOperationException>(() => services.AddMessageConsumers(SetServiceId));
+
+        Assert.Contains("AddMessagingConnections", inPublishing.Message);
+        Assert.Contains("AddMessagingConnections", inConsumers.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConnectionServiceId_CannotOverrideSharedIdAfterNestedConventionScan(bool kafka)
+    {
+        var consumer = CreateIsolatedConsumer();
+        var services = new ServiceCollection();
+        services.AddMessagingConnections(bus =>
+        {
+            bus.UseServiceId("billing");
+            if (kafka) bus.AddKafka<Events>(connection => connection.Configure(ConfigureKafka));
+            else bus.AddRabbitMq<Orders>(connection => connection.Configure(ConfigureRabbit));
+
+            services.AddMessageConsumers(consumers =>
+            {
+                if (kafka) consumers.AddConsumersFromAssembliesByConvention<Events>([consumer.Assembly]);
+                else consumers.AddConsumersFromAssembliesByConvention<Orders>([consumer.Assembly]);
+            });
+
+            var error = Assert.Throws<InvalidOperationException>(() =>
+            {
+                if (kafka) bus.Connection<Events, KafkaBuilder>().UseServiceId("override-billing");
+                else bus.Connection<Orders, RabbitMqBuilder>().UseServiceId("override-billing");
+            });
+            Assert.Contains("consumers have been registered", error.Message);
+        });
+    }
+
     private static (string Exchange, string BindingKey, string Queue) RabbitSubscription(Type consumer, string service)
     {
         RabbitMqBuilder? builder = null;
@@ -367,11 +795,14 @@ public sealed class MessagingRegistrationTests
     private static object Read(object target, string property) =>
         target.GetType().GetProperty(property, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(target)!;
 
-    private static Type CreateIsolatedConsumer(bool includeSecond = false, Type? consumerBase = null)
+    private static Type CreateIsolatedConsumer(
+        bool includeSecond = false,
+        Type? consumerBase = null,
+        string consumerName = "DiscoveredConsumer")
     {
         var assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("ConventionFixture"), AssemblyBuilderAccess.Run);
         var module = assembly.DefineDynamicModule("Main");
-        var first = module.DefineType("DiscoveredConsumer", TypeAttributes.Public, consumerBase ?? typeof(ConventionConsumer)).CreateType()!;
+        var first = module.DefineType(consumerName, TypeAttributes.Public, consumerBase ?? typeof(ConventionConsumer)).CreateType()!;
         if (includeSecond)
             module.DefineType("OtherConsumer", TypeAttributes.Public, typeof(ConventionConsumer)).CreateType();
         return first;

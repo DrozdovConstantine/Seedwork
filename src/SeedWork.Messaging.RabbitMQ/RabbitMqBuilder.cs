@@ -50,7 +50,7 @@ internal sealed record RabbitEndpoint(string Name, string Queue, string Exchange
     Func<TransportMessage, ConsumerDispatcher, CancellationToken, Task<ConsumerFailure?>> Dispatch);
 
 /// <summary>Описывает exchanges, маршруты публикации и очереди обработки одного подключения RabbitMQ.</summary>
-public sealed class RabbitMqBuilder
+public sealed class RabbitMqBuilder : IConventionPublisherConfiguration, IConventionConsumerConfiguration
 {
     internal RabbitMqOptions Options { get; } = new();
     internal ConnectionFactory? ConnectionFactory { get; private set; }
@@ -60,6 +60,8 @@ public sealed class RabbitMqBuilder
     internal Dictionary<string, (RabbitMqQueueTopology Consumer, RabbitMqQueueTopology Error)> QueueOverrides { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, (bool Durable, bool AutoDelete)> ExchangeOverrides { get; } = new(StringComparer.Ordinal);
     private readonly List<RabbitMqConsumerOptions> _consumerTopology = [];
+    private string? _serviceId;
+    private bool _conventionConfigured;
     private readonly MessagingBuilder _messaging;
     private readonly string _name;
     private readonly HashSet<(Type Consumer, Type Message)> _registeredConsumers = [];
@@ -67,6 +69,20 @@ public sealed class RabbitMqBuilder
     private readonly HashSet<(Type Consumer, Type Message)> _conventionConsumers = [];
     internal RabbitMqBuilder(MessagingBuilder messaging, string name) => (_messaging, _name) = (messaging, name);
 
+    /// <summary>Задаёт идентификатор сервиса для подписок этого подключения.</summary>
+    public RabbitMqBuilder UseServiceId(string serviceId)
+    {
+        _messaging.EnsureConnectionRegistrationPhase();
+        ConsumerDiscovery.ValidateServiceId(serviceId);
+        if (_serviceId is not null || _conventionConfigured) throw new InvalidOperationException("Connection service ID is already configured or consumers have been registered.");
+        _serviceId = serviceId;
+        return this;
+    }
+
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    void IConventionConsumerConfiguration.AddConsumersByConvention(Assembly assembly, Func<Type, bool>? consumerFilter)
+        => AddConsumersByConvention(assembly, consumerFilter: consumerFilter);
     /// <summary>Задаёт параметры соединения, проверки топологии и восстановления.</summary>
     public RabbitMqBuilder Configure(Action<RabbitMqOptions> configure) { configure(Options); return this; }
     /// <summary>Описывает durable exchange с типом подключения по умолчанию.</summary>
@@ -129,6 +145,8 @@ public sealed class RabbitMqBuilder
         return this;
     }
 
+    void IConventionPublisherConfiguration.PublishByConvention<TMessage>() => Publish<TMessage>();
+
     /// <summary>Публикация по соглашению: exchange и маршрут определяются именем контракта.</summary>
     public RabbitMqBuilder Publish<T>() where T : class
     {
@@ -139,6 +157,15 @@ public sealed class RabbitMqBuilder
         return Publish<T>($"{_name}/{name}", name, name);
     }
 
+    /// <summary>Регистрирует консумеры с общим идентификатором сервиса.</summary>
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    public RabbitMqBuilder AddConsumersByConvention(Assembly assembly, Func<Type, bool>? consumerFilter = null)
+    {
+        _messaging.EnsureRegistrationPhase(true);
+        return AddConsumersByConvention(assembly, _serviceId ?? _messaging.GetRequiredServiceId(), consumerFilter);
+    }
+
     /// <summary>Регистрирует обработчики по соглашению, формируя очередь по ID сервиса и типу обработчика.</summary>
     [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
     [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
@@ -147,6 +174,7 @@ public sealed class RabbitMqBuilder
         _messaging.EnsureRegistrationPhase(true);
         ArgumentNullException.ThrowIfNull(assembly);
         ConsumerDiscovery.ValidateServiceId(serviceId);
+        _conventionConfigured = true;
         foreach (var registration in ConsumerDiscovery.FindConsumers(assembly))
         {
             if (consumerFilter is not null && !consumerFilter(registration.Consumer)) continue;

@@ -39,22 +39,26 @@ await publisher.PublishAsync("orders", new OrderCreated(Guid.NewGuid()),
 от роли приложения.
 
 ```csharp
-builder.Services.AddMessagingConnections(bus => bus.AddRabbitMq<OrdersBroker>(rabbit =>
-    rabbit.Configure(options =>
-    {
-        options.Connection = new RabbitMqFieldsConnectionSettings
+builder.Services.AddMessagingConnections(bus =>
+{
+    bus.UseServiceId("billing");
+    bus.AddRabbitMq<OrdersBroker>(rabbit =>
+        rabbit.Configure(options =>
         {
-            HostName = "localhost", UserName = "guest", Password = "guest"
-        };
-        options.Topology = TopologyMode.CreateMissing;
-    })));
+            options.Connection = new RabbitMqFieldsConnectionSettings
+            {
+                HostName = "localhost", UserName = "guest", Password = "guest"
+            };
+            options.Topology = TopologyMode.CreateMissing;
+        }));
+});
 
 builder.Services.AddMessagePublishing(bus =>
-    bus.Connection<OrdersBroker, RabbitMqBuilder>().Publish<OrderCreated>());
+    bus.Publish<OrdersBroker, OrderCreated>());
 
 builder.Services.AddMessageConsumers(bus =>
-    bus.Connection<OrdersBroker, RabbitMqBuilder>()
-        .AddConsumersByConvention(typeof(OrderConsumer).Assembly, "billing"));
+    bus.AddConsumersFromAssembliesByConvention<OrdersBroker>(
+        [typeof(OrderConsumer).Assembly]));
 
 public sealed class OrdersBroker : IMessagingConnection;
 ```
@@ -64,23 +68,43 @@ public sealed class OrdersBroker : IMessagingConnection;
 `AddMessagingConnections` и `AddMessageConsumers`. Рабочие программы для
 каждой роли находятся в [примерах запуска](../../samples/Messaging/README.md).
 
-Для Kafka используются `AddKafka<TConnection>` и
-`Connection<TConnection, KafkaBuilder>()`. Тип маркера выбирает подключение
-внутри приложения. Соглашения используют CLR-имена контрактов для адресов брокера.
-Используйте одинаковые имена контрактов у издателя и получателя. Задайте один
-устойчивый ID сервиса для всех его реплик и разные ID для независимых сервисов.
-Переименование контракта или обработчика может изменить адрес подписки.
+`Publish<TConnection, TMessage>()` выбирает подключение по маркеру и применяет
+соглашения зарегистрированного адаптера. Для Kafka форма вызова та же, а
+подключение регистрируется через `AddKafka<TConnection>`.
+`AddConsumersFromAssembliesByConvention<TConnection>` выбирает адаптер по
+тому же маркеру. Для Kafka этот вызов использует одну партицию и коэффициент
+репликации 1. Чтобы задать другие параметры, используйте `KafkaBuilder`.
+Соглашения используют CLR-имена контрактов для адресов брокера.
+Используйте одинаковые имена контрактов у издателя и получателя.
+`UseServiceId` задаёт общий идентификатор сервиса.
+По соглашению он входит в имя очереди RabbitMQ и группы потребителей Kafka.
+Используйте одинаковый идентификатор у всех реплик сервиса и разные у
+независимых сервисов. Изменение идентификатора создаёт новые имена подписок.
+Переименование контракта или обработчика также может изменить адрес подписки.
+Чтобы переопределить общий идентификатор для одного подключения, вызовите
+`UseServiceId` на его builder внутри `AddMessagingConnections`. Например,
+в блоке `AddRabbitMq<OrdersBroker>` из примера выше перед настройкой брокера
+можно добавить `rabbit.UseServiceId("billing-orders");`. Для Kafka
+используйте `kafka.UseServiceId("billing-events");` в блоке `AddKafka`.
+Подписка по соглашению использует значение подключения, а если оно не задано,
+общее значение шины. При отсутствии обоих значений регистрация такой подписки
+завершается ошибкой. Публикация и явные подписки обходятся без идентификатора.
+Для отдельного вызова `AddConsumersByConvention` на builder можно передать
+идентификатор явно через параметр `serviceId`.
 
 Закрытые обобщённые типы, например `Envelope<OrderCreated>`, требуют явной
 настройки маршрута или подписки. Если в одной сборке находятся обработчики
 внутренней и внешней шины, передайте `consumerFilter` в
-`AddConsumersByConvention`. Фильтр получает тип обработчика и включает его,
-если возвращает `true`. Обработчики, исключённые фильтром, можно зарегистрировать
-явно.
+`AddConsumersFromAssembliesByConvention`. Фильтр необязателен. Он получает тип
+обработчика и включает его, если возвращает `true`. Передайте одну или несколько
+сборок. Массив может содержать повторы, каждая сборка сканируется один раз за
+вызов. Обработчики, исключённые фильтром, можно зарегистрировать явно.
 
 ```csharp
-rabbit.AddConsumersByConvention(typeof(OrderConsumer).Assembly, "billing",
-    consumerFilter: type => type != typeof(ExternalOrderConsumer));
+builder.Services.AddMessageConsumers(bus =>
+    bus.AddConsumersFromAssembliesByConvention<OrdersBroker>(
+        [typeof(OrderConsumer).Assembly, typeof(PaymentConsumer).Assembly],
+        consumerFilter: type => type != typeof(ExternalOrderConsumer)));
 ```
 
 Если для типа задан ровно один маршрут, вызовите `PublishAsync(message)`.
@@ -88,8 +112,10 @@ rabbit.AddConsumersByConvention(typeof(OrderConsumer).Assembly, "billing",
 Для маршрута по соглашению его возвращает
 `MessagingBuilder.ConventionRoute<TConnection, TMessage>()`.
 
-Для управляемой извне топологии задайте имена и параметры явно. Используйте
-`Exchange` или `Topic` вместе с именованным `Publish`, а для подписок —
+Для управляемой извне топологии задайте имена и параметры явно. Получите
+нужный builder через `Connection<TConnection, RabbitMqBuilder>()` или
+`Connection<TConnection, KafkaBuilder>()`. Используйте `Exchange` или `Topic`
+вместе с именованным `Publish`, а для подписок —
 `Consume` или `AddConsumersFromAssembly` внутри `AddMessageConsumers`.
 `ValidateOnly` проверяет уже подготовленную топологию. `CreateMissing`
 создаёт недостающие объекты с заданными параметрами.

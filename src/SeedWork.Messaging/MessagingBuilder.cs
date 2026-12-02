@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -5,6 +7,21 @@ using Microsoft.Extensions.Hosting;
 
 namespace SeedWork.Messaging;
 
+/// <summary>Регистрирует публикацию по соглашению конкретного транспорта.</summary>
+public interface IConventionPublisherConfiguration
+{
+    /// <summary>Добавляет маршрут сообщения с настройками по умолчанию.</summary>
+    void PublishByConvention<TMessage>() where TMessage : class;
+}
+
+/// <summary>Регистрирует consumers по соглашению транспорта.</summary>
+public interface IConventionConsumerConfiguration
+{
+    /// <summary>Регистрирует consumers из сборки.</summary>
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    void AddConsumersByConvention(Assembly assembly, Func<Type, bool>? consumerFilter);
+}
 /// <summary>Контракт адаптера брокера: подготовка, приём и отправка сериализованных сообщений.</summary>
 public interface IMessageTransport : IAsyncDisposable
 {
@@ -40,6 +57,28 @@ public sealed class MessagingBuilder
     private readonly HashSet<string> _endpoints = new(StringComparer.Ordinal);
     private readonly Dictionary<Type, object> _typedConnections = [];
     internal string? RegistrationPhase { get; set; }
+    private string? _serviceId;
+
+    /// <summary>Задаёт стабильный идентификатор сервиса для подписок по соглашению.</summary>
+    public void UseServiceId(string serviceId)
+    {
+        if (RegistrationPhase != "AddMessagingConnections")
+            throw new InvalidOperationException("Configure the service ID inside AddMessagingConnections.");
+        ConsumerDiscovery.ValidateServiceId(serviceId);
+        if (_serviceId is not null)
+            throw new InvalidOperationException("Service ID is already configured.");
+        _serviceId = serviceId;
+    }
+
+    /// <summary>Проверяет фазу настройки подключений.</summary>
+    public void EnsureConnectionRegistrationPhase()
+    {
+        if (RegistrationPhase != "AddMessagingConnections")
+            throw new InvalidOperationException("Configure connection service ID inside AddMessagingConnections.");
+    }
+    /// <summary>Возвращает идентификатор сервиса, необходимый для подписок по соглашению.</summary>
+    public string GetRequiredServiceId() => _serviceId
+        ?? throw new InvalidOperationException("Configure the service ID using UseServiceId before registering consumers by convention.");
     /// <summary>Проверяет, что маршрут или подписка добавляется в соответствующей фазе регистрации.</summary>
     public void EnsureRegistrationPhase(bool consumers)
     {
@@ -60,6 +99,34 @@ public sealed class MessagingBuilder
         => _typedConnections.TryGetValue(typeof(TConnection), out var value) && value is TBuilder builder
             ? builder : throw new InvalidOperationException($"Connection {typeof(TConnection)} is not registered with builder {typeof(TBuilder)}.");
 
+    /// <summary>Регистрирует публикацию сообщения по соглашению выбранного подключения.</summary>
+    public void Publish<TConnection, TMessage>() where TConnection : IMessagingConnection where TMessage : class
+    {
+        EnsureRegistrationPhase(false);
+        if (!_typedConnections.TryGetValue(typeof(TConnection), out var configuration))
+            throw new InvalidOperationException($"Connection {typeof(TConnection)} is not registered.");
+        if (configuration is not IConventionPublisherConfiguration publisher)
+            throw new InvalidOperationException($"Connection {typeof(TConnection)} does not support convention publishing.");
+        publisher.PublishByConvention<TMessage>();
+    }
+
+    /// <summary>Регистрирует обработчики из сборок по соглашению подключения.</summary>
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    public void AddConsumersFromAssembliesByConvention<TConnection>(IEnumerable<Assembly> assemblies, Func<Type, bool>? consumerFilter = null)
+        where TConnection : IMessagingConnection
+    {
+        EnsureRegistrationPhase(true);
+        ArgumentNullException.ThrowIfNull(assemblies);
+        var unique = assemblies.ToArray();
+        if (unique.Length == 0 || unique.Any(a => a is null))
+            throw new ArgumentException("At least one non-null assembly is required.", nameof(assemblies));
+        if (!_typedConnections.TryGetValue(typeof(TConnection), out var configuration))
+            throw new InvalidOperationException($"Connection {typeof(TConnection)} is not registered.");
+        if (configuration is not IConventionConsumerConfiguration consumers)
+            throw new InvalidOperationException($"Connection {typeof(TConnection)} does not support convention consumers.");
+        foreach (var assembly in unique.Distinct()) consumers.AddConsumersByConvention(assembly, consumerFilter);
+    }
     internal MessagingBuilder(IServiceCollection services) => Services = services;
 
     /// <summary>Регистрирует один экземпляр адаптера под уникальным именем подключения.</summary>
@@ -108,7 +175,8 @@ public static class MessagingServiceCollectionExtensions
         services.AddLogging();
         services.AddSingleton<ConsumerDispatcher>();
         services.AddHostedService<MessagingHostedService>();
-        configure(builder);
+        builder.RegistrationPhase = "AddMessagingConnections";
+        try { configure(builder); } finally { builder.RegistrationPhase = null; }
         return services;
     }
 
@@ -116,8 +184,9 @@ public static class MessagingServiceCollectionExtensions
     public static IServiceCollection AddMessagePublishing(this IServiceCollection services, Action<MessagingBuilder> configure)
     {
         var builder = GetBuilder(services);
+        var previousPhase = builder.RegistrationPhase;
         builder.RegistrationPhase = "AddMessagePublishing";
-        try { configure(builder); } finally { builder.RegistrationPhase = null; }
+        try { configure(builder); } finally { builder.RegistrationPhase = previousPhase; }
         services.TryAddSingleton<IMessagePublisher, MessagePublisher>();
         return services;
     }
@@ -126,8 +195,9 @@ public static class MessagingServiceCollectionExtensions
     public static IServiceCollection AddMessageConsumers(this IServiceCollection services, Action<MessagingBuilder> configure)
     {
         var builder = GetBuilder(services);
+        var previousPhase = builder.RegistrationPhase;
         builder.RegistrationPhase = "AddMessageConsumers";
-        try { configure(builder); } finally { builder.RegistrationPhase = null; }
+        try { configure(builder); } finally { builder.RegistrationPhase = previousPhase; }
         return services;
     }
 
