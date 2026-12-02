@@ -20,6 +20,8 @@ public sealed class KafkaTransport : IMessageTransport
     private readonly ILogger _logger;
     private IProducer<string, byte[]>? _producer;
     public string Name { get; }
+    public bool IsUsed => _config.HasPublishRoutes || _config.Endpoints.Count != 0 || _config.Topics.Count != 0;
+    public void ValidateConfiguration() => _config.Validate();
 
     internal KafkaTransport(string name, KafkaBuilder config, ConsumerDispatcher dispatcher, ILogger logger)
         => (Name, _config, _dispatcher, _logger) = (name, config, dispatcher, logger);
@@ -27,6 +29,7 @@ public sealed class KafkaTransport : IMessageTransport
     /// <summary>Проверяет или создаёт topics и подготавливает producer до запуска обработки.</summary>
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
+        _config.Validate();
         using var admin = new AdminClientBuilder(new AdminClientConfig(CopyClientConfig())).Build();
         foreach (var topic in _config.Topics.Values)
         {
@@ -49,7 +52,7 @@ public sealed class KafkaTransport : IMessageTransport
                 throw new InvalidOperationException($"Missing or incompatible Kafka topic: {topic.Name}");
         }
         // Идемпотентный producer защищает от части повторных записей при отправке, но не обеспечивает exactly-once бизнес-действия.
-        _producer = new ProducerBuilder<string, byte[]>(new ProducerConfig(CopyClientConfig())
+        if (_config.HasPublishRoutes) _producer = new ProducerBuilder<string, byte[]>(new ProducerConfig(CopyClientConfig())
         {
             EnableIdempotence = true, Acks = Acks.All, AllowAutoCreateTopics = false,
             MessageTimeoutMs = 30000

@@ -8,6 +8,13 @@
 Ниже — 14 примеров: первые два представляют самостоятельные приложения, остальные
 заменяют или дополняют указанные части первого. Альтернативные регистрации не складываются вместе.
 
+Для нового приложения используйте `AddKafka<TConnection>` внутри
+`AddMessagingConnections` и настройте маршруты и подписки в отдельных вызовах
+`AddMessagePublishing` и `AddMessageConsumers`. Соглашения задают один partition
+и replication factor 1 по умолчанию. При явной настройке число партиций и реплик
+можно указать в `Topic`. Оба режима топологии сверяют эти значения с брокером.
+[Раздельное подключение и соглашения](../SeedWork.Messaging/README.md#раздельное-подключение).
+
 ## Содержание
 
 - [Термины и настройки](#reference)
@@ -135,20 +142,23 @@ using SeedWork.Messaging;
 using SeedWork.Messaging.Kafka;
 
 var builder = Host.CreateApplicationBuilder(args);
-builder.Services.AddSeedWorkMessaging(bus => bus.AddKafka("kafka", kafka => kafka
+builder.Services.AddMessagingConnections(bus => bus.AddKafka<OrdersBroker>(kafka => kafka
     .Configure(options =>
     {
         options.Connection = new KafkaConnectionSettings { BootstrapServers = "127.0.0.1:19092" };
         options.Topology = TopologyMode.CreateMissing;
         options.ConsumerDefaults.Group = "billing-v1";
         options.ConsumerDefaults.Retry.MaxRetries = 2;
-    })
+    })));
+
+builder.Services.AddMessageConsumers(bus => bus.Connection<OrdersBroker, KafkaBuilder>()
     .Topic("orders.v1", partitions: 2, replicationFactor: 1)
-    .Consume<OrderCreated, OrderConsumer>("billing-orders", "orders.v1")));
+    .Consume<OrderCreated, OrderConsumer>("billing-orders", "orders.v1"));
 
 using var host = builder.Build();
 await host.RunAsync();
 
+public sealed class OrdersBroker : IMessagingConnection;
 public sealed record OrderCreated(Guid Id, decimal Amount);
 
 public sealed class OrderConsumer(ILogger<OrderConsumer> logger) : IConsumer<OrderCreated>
@@ -190,14 +200,16 @@ using SeedWork.Messaging;
 using SeedWork.Messaging.Kafka;
 
 var builder = Host.CreateApplicationBuilder(args);
-builder.Services.AddSeedWorkMessaging(bus => bus.AddKafka("kafka", kafka => kafka
+builder.Services.AddMessagingConnections(bus => bus.AddKafka<OrdersBroker>(kafka => kafka
     .Configure(options =>
     {
         options.Connection = new KafkaConnectionSettings { BootstrapServers = "127.0.0.1:19092" };
         options.Topology = TopologyMode.CreateMissing;
-    })
+    })));
+
+builder.Services.AddMessagePublishing(bus => bus.Connection<OrdersBroker, KafkaBuilder>()
     .Topic("orders.v1", partitions: 2, replicationFactor: 1)
-    .Publish<OrderCreated>("orders-created", "orders.v1")));
+    .Publish<OrderCreated>("orders-created", "orders.v1"));
 
 using var host = builder.Build();
 await host.StartAsync();
@@ -212,6 +224,7 @@ finally
     await host.StopAsync();
 }
 
+public sealed class OrdersBroker : IMessagingConnection;
 public sealed record OrderCreated(Guid Id, decimal Amount);
 ```
 
@@ -318,7 +331,7 @@ public sealed class OrderConsumerConfiguration
 ## 6. Передача Assembly и нескольких сборок
 
 До регистрации получите `var consumerAssembly = typeof(OrderConsumer).Assembly;`.
-Внутри AddKafka после Configure:
+Вызовите в блоке AddMessageConsumers:
 
 ```csharp
 kafka.AddConsumersFromAssembly(consumerAssembly);
@@ -386,7 +399,7 @@ dotnet run --project artifacts/tutorials/KafkaConsumer
 `options.Group = "billing-v1"`, оставив размеры topic равными нулю.
 
 Partitions/ReplicationFactor со значением 0 используют общее объявление. Если необходимых
-значений нет нигде, регистрация завершится ошибкой. Совпадающие объявления допустимы,
+значений нет нигде, запуск host завершится ошибкой. Совпадающие объявления допустимы,
 разные значения отклоняются независимо от порядка ручных вызовов и сканирования.
 
 После создания ресурсов замените тело Configure подключения:
@@ -442,7 +455,7 @@ endpoint не изменяют политику другого.
 
 ### Вариант 1: ручная регистрация
 
-Внутри `AddKafka` замените цепочку из первого примера. Для созданного заказа
+Внутри `AddMessageConsumers` замените цепочку из первого примера. Для созданного заказа
 разрешены два повтора; отменённый сразу приостанавливает свою партицию при ошибке.
 
 ```csharp
@@ -496,7 +509,7 @@ public sealed class CancelledConfiguration
 
 ### Маршруты издателя для двух типов
 
-В отдельном издателе замените цепочку регистрации внутри `AddKafka` на следующую.
+В отдельном издателе замените цепочку регистрации внутри `AddMessagePublishing` на следующую.
 Тип `OrderCancelled` должен быть доступен издателю или объявлен им в совместимой
 с JSON форме:
 
@@ -588,37 +601,13 @@ Error topic, пропуск ошибочной записи и публичны�
 <a id="connections"></a>
 ## 13. Несколько подключений и RabbitMQ в одной шине
 
-Замените единственный вызов AddSeedWorkMessaging в приложении издателя. Для RabbitMQ
-добавьте ссылку на `src/SeedWork.Messaging.RabbitMQ/SeedWork.Messaging.RabbitMQ.csproj`
-через `dotnet add <проект> reference <путь>` и `using SeedWork.Messaging.RabbitMQ;`.
-Задайте SalesKafka, AuditKafka и RabbitMQ в конфигурации приложения.
-
-```csharp
-builder.Services.AddSeedWorkMessaging(bus =>
-{
-    bus.AddKafka("sales-kafka", kafka => kafka
-        .Configure(o => { o.Connection = new KafkaConnectionSettings { BootstrapServers = builder.Configuration["SalesKafka:BootstrapServers"]! }; o.Topology = TopologyMode.CreateMissing; })
-        .Topic("orders.v1", 2, 1)
-        .Publish<OrderCreated>("sales-orders", "orders.v1"));
-    bus.AddKafka("audit-kafka", kafka => kafka
-        .Configure(o => { o.Connection = new KafkaConnectionSettings { BootstrapServers = builder.Configuration["AuditKafka:BootstrapServers"]! }; o.Topology = TopologyMode.CreateMissing; })
-        .Topic("orders.v1", 2, 1)
-        .Publish<OrderCreated>("audit-orders", "orders.v1"));
-    bus.AddRabbitMq("billing-rabbit", rabbit => rabbit
-        .Configure(o => { o.Connection = new RabbitMqFieldsConnectionSettings
-        {
-            HostName = builder.Configuration["RabbitMQ:HostName"]!,
-            UserName = builder.Configuration["RabbitMQ:UserName"]!,
-            Password = builder.Configuration["RabbitMQ:Password"]!
-        }; o.Topology = TopologyMode.CreateMissing; })
-        .Exchange("orders.v1")
-        .Publish<OrderCreated>("billing-orders", "orders.v1", "orders.created"));
-});
-```
-
-Все имена маршрутов уникальны. Один PublishAsync выбирает один маршрут; для нескольких
-назначений нужны отдельные вызовы без общей транзакции. Получатель RabbitMQ должен заранее
-подготовить очередь и binding. AddSeedWorkMessaging вызывается один раз на IServiceCollection.
+В [готовом примере издателя](../../samples/Messaging/Publisher/Program.cs)
+два подключения с разными маркерами зарегистрированы в одном вызове
+`AddMessagingConnections`. В отдельном вызове `AddMessagePublishing` каждое
+подключение получает свой именованный маршрут для того же типа сообщения.
+Передайте имя маршрута в `PublishAsync`. Для отправки через оба подключения
+вызовите метод дважды. Получатель RabbitMQ предварительно создаёт свою очередь
+и привязку.
 
 <a id="telemetry"></a>
 ## 14. Логи, трассы и метрики

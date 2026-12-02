@@ -13,10 +13,10 @@ using SeedWork.Messaging.RabbitMQ;
 
 var builder = Host.CreateApplicationBuilder(args);
 // Один тип обработчика используется для обоих брокеров; каждый endpoint имеет собственное имя и подписку.
-builder.Services.AddSeedWorkMessaging(b =>
+builder.Services.AddMessagingConnections(b =>
 {
     // RabbitMQ создаёт входную очередь, binding и error queue; этот сервис запускается до издателя.
-    b.AddRabbitMq("rabbit", r => r.Configure(o =>
+    b.AddRabbitMq<OrdersRabbit>(r => r.Configure(o =>
     {
         o.Connection = new RabbitMqFieldsConnectionSettings
         {
@@ -30,9 +30,9 @@ builder.Services.AddSeedWorkMessaging(b =>
         o.Topology = TopologyMode.CreateMissing;
         o.ConsumerDefaults.ExchangeType = RabbitMqExchangeType.Topic;
         o.ConsumerDefaults.Retry.MaxRetries = 3;
-    }).AddConsumersFromAssembly(typeof(OrderConsumer).Assembly));
+    }));
     // Экземпляры сервиса с одной группой billing-v1 делят партиции между собой.
-    b.AddKafka("kafka", k => k.Configure(o =>
+    b.AddKafka<OrdersKafka>(k => k.Configure(o =>
     {
         o.Connection = new KafkaConnectionSettings
         {
@@ -45,7 +45,12 @@ builder.Services.AddSeedWorkMessaging(b =>
         o.Topology = TopologyMode.CreateMissing;
         o.ConsumerDefaults.Group = "billing-v1";
         o.ConsumerDefaults.Retry.MaxRetries = 2;
-    }).AddConsumersFromAssembly(typeof(OrderConsumer).Assembly));
+    }));
+});
+builder.Services.AddMessageConsumers(b =>
+{
+    b.Connection<OrdersRabbit, RabbitMqBuilder>().AddConsumersFromAssembly(typeof(OrderConsumer).Assembly);
+    b.Connection<OrdersKafka, KafkaBuilder>().AddConsumersFromAssembly(typeof(OrderConsumer).Assembly);
 });
 // Подключаем общий источник и источники адаптеров; связь с издателем восстанавливается из headers.
 builder.Services.AddOpenTelemetry().ConfigureResource(r => r.AddService("seedwork-consumer"))
@@ -61,6 +66,8 @@ await host.RunAsync(stop.Token);
 
 // Независимая модель получателя: необязательное поле совместимо с JSON первой версии издателя.
 public sealed record OrderSubmitted(Guid Id, decimal Amount, string Currency = "RUB");
+public sealed class OrdersRabbit : IMessagingConnection;
+public sealed class OrdersKafka : IMessagingConnection;
 public sealed class OrderConsumer(ILogger<OrderConsumer> logger) : IConsumer<OrderSubmitted>
 {
     public Task ConsumeAsync(MessageContext<OrderSubmitted> context, CancellationToken cancellationToken)

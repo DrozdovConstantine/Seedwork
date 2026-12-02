@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -74,12 +76,9 @@ public sealed class PipelineTests
         var transport = new RecordingTransport();
         var collection = new ServiceCollection();
         collection.AddSingleton(state);
-        collection.AddSeedWorkMessaging(b =>
-        {
-            b.AddConnection("recording", _ => transport);
-            b.AddRoute<Payload>("route", "recording", "destination");
-            b.AddConsumer<Payload, TestConsumer>("endpoint");
-        });
+        collection.AddMessagingConnections(b => b.AddConnection("recording", _ => transport));
+        collection.AddMessagePublishing(b => b.AddRoute<Payload>("route", "recording", "destination"));
+        collection.AddMessageConsumers(b => b.AddConsumer<Payload, TestConsumer>("endpoint"));
         await using var services = collection.BuildServiceProvider();
         var publisher = services.GetRequiredService<IMessagePublisher>();
         using var parent = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
@@ -105,9 +104,15 @@ public sealed class PipelineTests
     }
 
     [Fact]
-    public void Configuration_RejectsUnknownConnectionsAndInvalidRetries()
+    public async Task Configuration_RejectsUnknownConnectionsAndInvalidRetries()
     {
-        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddSeedWorkMessaging(b => b.AddRoute<Payload>("r", "missing", "t")));
+        var hostBuilder = Host.CreateApplicationBuilder();
+        hostBuilder.Logging.ClearProviders();
+        hostBuilder.Services.AddMessagingConnections(_ => { });
+        hostBuilder.Services.AddMessagePublishing(b => b.AddRoute<Payload>("r", "missing", "t"));
+        using var host = hostBuilder.Build();
+        var missingConnection = await Assert.ThrowsAsync<ArgumentException>(() => host.StartAsync());
+        Assert.Contains("Unknown connection: missing", missingConnection.Message);
         Assert.Throws<ArgumentException>(() => new RetryOptions { MaxRetries = -1 }.Validate());
         var retry = new RetryOptions { Interval = TimeSpan.FromSeconds(2), Exponential = true, MaxInterval = TimeSpan.FromSeconds(5) };
         Assert.Equal(TimeSpan.FromSeconds(2), retry.GetDelay(1));
@@ -119,7 +124,8 @@ public sealed class PipelineTests
     {
         var services = new ServiceCollection();
         services.AddSingleton(state);
-        services.AddSeedWorkMessaging(b => b.AddConsumer<Payload, TestConsumer>("endpoint"));
+        services.AddMessagingConnections(_ => { });
+        services.AddMessageConsumers(b => b.AddConsumer<Payload, TestConsumer>("endpoint"));
         return services.BuildServiceProvider();
     }
     private static Task<ConsumerFailure?> Dispatch(ServiceProvider services, RetryOptions retry, CancellationToken ct = default)

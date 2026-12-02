@@ -10,6 +10,15 @@ internal sealed class MessagePublisher(MessagingBuilder builder, IEnumerable<IMe
 {
     private readonly IReadOnlyDictionary<string, IMessageTransport> _transports = transports.ToDictionary(t => t.Name);
 
+    public Task PublishAsync<T>(T message, PublishOptions? options = null,
+        CancellationToken cancellationToken = default) where T : class
+    {
+        var routes = builder.Routes.Where(pair => pair.Value.MessageType == typeof(T)).Select(pair => pair.Key).Take(2).ToArray();
+        if (routes.Length != 1)
+            throw new InvalidOperationException($"Expected exactly one route for {typeof(T)}; found {(routes.Length == 0 ? "none" : "multiple")}. Specify a route explicitly.");
+        return PublishAsync(routes[0], message, options, cancellationToken);
+    }
+
     public async Task PublishAsync<T>(string route, T message, PublishOptions? options = null,
         CancellationToken cancellationToken = default) where T : class
     {

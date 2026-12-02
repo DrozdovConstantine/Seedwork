@@ -12,6 +12,27 @@ internal static class ConsumerDiscovery
 {
     internal sealed record Registration(Type Consumer, Type Message, Type Configuration);
 
+    internal static IReadOnlyList<Registration> FindConsumers(Assembly assembly) => assembly.GetTypes()
+        .Where(t => t.IsClass && !t.IsAbstract && !t.ContainsGenericParameters)
+        .OrderBy(t => t.FullName, StringComparer.Ordinal)
+        .SelectMany(t => t.GetInterfaces().Where(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IConsumer<>))
+            .Select(i => new Registration(t, i.GetGenericArguments()[0], t)))
+        .ToArray();
+
+    internal static string ContractName(Type type)
+    {
+        if (type.IsGenericType || type.ContainsGenericParameters)
+            throw new InvalidOperationException($"Generic message type '{type}' cannot use naming conventions. Configure its route or subscription explicitly.");
+        return type.FullName ?? throw new ArgumentException("Message type must have a stable full name.");
+    }
+
+    internal static void ValidateServiceId(string serviceId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceId);
+        if (serviceId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')))
+            throw new ArgumentException("Service ID must contain only ASCII letters, digits, '-' or '_'.", nameof(serviceId));
+    }
+
     internal static IReadOnlyList<Registration> Find(Assembly assembly, Type configurationBase)
     {
         Type[] types;

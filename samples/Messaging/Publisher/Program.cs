@@ -14,9 +14,9 @@ using SeedWork.Messaging.RabbitMQ;
 
 var builder = Host.CreateApplicationBuilder(args);
 // Оба транспорта регистрируются в одной шине; выбор брокера задаётся именем маршрута при публикации.
-builder.Services.AddSeedWorkMessaging(b =>
+builder.Services.AddMessagingConnections(b =>
 {
-    b.AddRabbitMq("rabbit", r => r.Configure(o =>
+    b.AddRabbitMq<OrdersRabbit>(r => r.Configure(o =>
     {
         o.Connection = new RabbitMqFieldsConnectionSettings
         {
@@ -28,8 +28,8 @@ builder.Services.AddSeedWorkMessaging(b =>
             UseTls = builder.Configuration.GetValue("RabbitMQ:UseTls", false)
         };
         o.Topology = TopologyMode.CreateMissing;
-    }).Exchange("orders.v1").Publish<OrderSubmitted>("orders-rabbit", "orders.v1", "submitted"));
-    b.AddKafka("kafka", k => k.Configure(o =>
+    }));
+    b.AddKafka<OrdersKafka>(k => k.Configure(o =>
     {
         o.Connection = new KafkaConnectionSettings
         {
@@ -40,7 +40,12 @@ builder.Services.AddSeedWorkMessaging(b =>
             SaslPassword = builder.Configuration["Kafka:SaslPassword"]
         };
         o.Topology = TopologyMode.CreateMissing;
-    }).Topic("orders.v1", 2, 1).Publish<OrderSubmitted>("orders-kafka", "orders.v1"));
+    }));
+});
+builder.Services.AddMessagePublishing(b =>
+{
+    b.Connection<OrdersRabbit, RabbitMqBuilder>().Exchange("orders.v1").Publish<OrderSubmitted>("orders-rabbit", "orders.v1", "submitted");
+    b.Connection<OrdersKafka, KafkaBuilder>().Topic("orders.v1", 2, 1).Publish<OrderSubmitted>("orders-kafka", "orders.v1");
 });
 // Пример сам настраивает экспорт в Aspire Dashboard; при Service Defaults экспортёр повторно не добавляют.
 builder.Services.AddOpenTelemetry().ConfigureResource(r => r.AddService("seedwork-publisher"))
@@ -75,3 +80,5 @@ finally { await host.StopAsync(); }
 
 // Контракт принадлежит сервису-издателю; общей сборки бизнес-моделей у сервисов нет.
 public sealed record OrderSubmitted(Guid Id, decimal Amount);
+public sealed class OrdersRabbit : IMessagingConnection;
+public sealed class OrdersKafka : IMessagingConnection;

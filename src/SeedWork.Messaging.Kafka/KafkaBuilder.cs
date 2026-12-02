@@ -42,7 +42,9 @@ public sealed class KafkaBuilder
     private readonly string _name;
     private readonly HashSet<(Type Consumer, Type Message)> _registeredConsumers = [];
     private readonly HashSet<(Type Consumer, Type Message)> _scannedConsumers = [];
+    private readonly HashSet<(Type Consumer, Type Message)> _conventionConsumers = [];
     private readonly HashSet<string> _routeTopics = new(StringComparer.Ordinal);
+    internal bool HasPublishRoutes => _routeTopics.Count != 0;
     internal KafkaBuilder(MessagingBuilder messaging, string name) => (_messaging, _name) = (messaging, name);
 
     /// <summary>Задаёт параметры клиентов Kafka и режим управления топологией.</summary>
@@ -60,18 +62,61 @@ public sealed class KafkaBuilder
     /// <summary>Связывает маршрут одного типа сообщения с явно описанным topic.</summary>
     public KafkaBuilder Publish<T>(string route, string topic) where T : class
     {
+        _messaging.EnsureRegistrationPhase(false);
         _routeTopics.Add(topic);
         _messaging.AddRoute<T>(route, _name, topic);
         return this;
+    }
+
+    /// <summary>Регистрирует публикацию в topic, названный по типу сообщения.</summary>
+    public KafkaBuilder Publish<T>(int partitions = 1, short replicationFactor = 1) where T : class
+    {
+        _messaging.EnsureRegistrationPhase(false);
+        var name = ConventionTopic(typeof(T));
+        Topic(name, partitions, replicationFactor);
+        return Publish<T>($"{_name}/{ConsumerDiscovery.ContractName(typeof(T))}", name);
+    }
+
+    /// <summary>Регистрирует обработчики по соглашению; ID сервиса является consumer group.</summary>
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    public KafkaBuilder AddConsumersByConvention(Assembly assembly, string serviceId, int partitions = 1, short replicationFactor = 1, Func<Type, bool>? consumerFilter = null)
+    {
+        _messaging.EnsureRegistrationPhase(true);
+        ArgumentNullException.ThrowIfNull(assembly);
+        ConsumerDiscovery.ValidateServiceId(serviceId);
+        foreach (var registration in ConsumerDiscovery.FindConsumers(assembly))
+        {
+            if (consumerFilter is not null && !consumerFilter(registration.Consumer)) continue;
+            var pair = (registration.Consumer, registration.Message);
+            if (_registeredConsumers.Contains(pair))
+                throw new InvalidOperationException($"Consumer '{pair.Consumer.FullName}' for '{pair.Message.FullName}' is already registered.");
+            var topic = ConventionTopic(registration.Message);
+            Topic(topic, partitions, replicationFactor);
+            var group = $"{serviceId}.{registration.Consumer.FullName}";
+            ConsumerDiscovery.Register(this, registration, $"{_name}/{group}/{topic}", topic, group, null);
+            _conventionConsumers.Add(pair);
+        }
+        return this;
+    }
+
+    private static string ConventionTopic(Type type)
+    {
+        var source = ConsumerDiscovery.ContractName(type);
+        var name = string.Concat(source.Select(c => c switch { '_' => "__", '+' => "_p", '`' => "_g", _ => c.ToString() }));
+        if (name.Length > 249 || name is "." or ".." || name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '_' or '-')))
+            throw new InvalidOperationException($"Message type '{type}' cannot be used as a Kafka topic by convention. Configure an explicit topic.");
+        return name;
     }
     /// <summary>Регистрирует обработку topic в consumer group с настройками повторов этого подключения.</summary>
     /// <remarks>Экземпляры сервиса используют одну группу для распределения партиций; отдельная группа получает независимый поток.</remarks>
     public KafkaBuilder Consume<T, TConsumer>(string endpoint, string topic, string? group = null,
         Action<RetryOptions>? configureRetry = null) where T : class where TConsumer : class, IConsumer<T>
     {
+        _messaging.EnsureRegistrationPhase(true);
         group ??= Options.ConsumerDefaults.Group;
         ArgumentException.ThrowIfNullOrWhiteSpace(group);
-        if (_scannedConsumers.Contains((typeof(TConsumer), typeof(T))))
+        if (_scannedConsumers.Contains((typeof(TConsumer), typeof(T))) || _conventionConsumers.Contains((typeof(TConsumer), typeof(T))))
             throw new InvalidOperationException($"Consumer '{typeof(TConsumer).FullName}' for message '{typeof(T).FullName}' is already registered by scanning on '{_name}'.");
         _messaging.AddConsumer<T, TConsumer>(endpoint);
         var retry = ConsumerDiscovery.CloneRetry(Options.ConsumerDefaults.Retry ??
@@ -90,6 +135,7 @@ public sealed class KafkaBuilder
     [RequiresDynamicCode("Consumer scanning closes generic registration methods at runtime. Use explicit Consume registration for NativeAOT.")]
     public KafkaBuilder AddConsumersFromAssembly(Assembly assembly)
     {
+        _messaging.EnsureRegistrationPhase(true);
         ArgumentNullException.ThrowIfNull(assembly);
         var registrations = ConsumerDiscovery.Find(assembly, typeof(KafkaConsumerConfiguration<,>));
         foreach (var registration in registrations)
@@ -144,14 +190,18 @@ public sealed class KafkaBuilder
 
 public static class KafkaRegistrationExtensions
 {
-    /// <summary>Добавляет именованный адаптер Kafka с общим producer и отдельным consumer для каждого endpoint.</summary>
-    public static MessagingBuilder AddKafka(this MessagingBuilder messaging, string name, Action<KafkaBuilder> configure)
+    /// <summary>Добавляет подключение, идентифицируемое типом маркера.</summary>
+    public static MessagingBuilder AddKafka<TConnection>(this MessagingBuilder messaging, Action<KafkaBuilder> configure)
+        where TConnection : IMessagingConnection
     {
+        var name = typeof(TConnection).AssemblyQualifiedName!;
         var builder = new KafkaBuilder(messaging, name);
         configure(builder);
-        builder.Validate();
-        messaging.AddConnection(name, sp => new KafkaTransport(name, builder,
-            sp.GetRequiredService<ConsumerDispatcher>(), sp.GetRequiredService<ILogger<KafkaTransport>>()));
+        messaging.AddTypedConnection<TConnection>(builder);
+        messaging.AddConnection(name, sp =>
+        {
+            return new KafkaTransport(name, builder, sp.GetRequiredService<ConsumerDispatcher>(), sp.GetRequiredService<ILogger<KafkaTransport>>());
+        });
         return messaging;
     }
 }

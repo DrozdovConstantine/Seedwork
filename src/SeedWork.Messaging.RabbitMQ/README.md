@@ -93,9 +93,15 @@ rabbit.Configure(options =>
 Ручной `Exchange(name)` использует тип подключения; явный тип переопределяет его.
 `configureRetry` в ручном `Consume` изменяет копию политики подключения.
 
-Очереди текущей версии фиксированы: durable quorum; входная очередь использует single
-active consumer и `x-delivery-limit=-1`, prefetch равен 1. Exchange durable.
-Эти параметры не являются пользовательскими настройками ConsumerOptions.
+По умолчанию очереди имеют тип durable quorum. Входная очередь использует single
+active consumer и `x-delivery-limit=-1`, prefetch равен 1. Exchange по умолчанию durable.
+Для явной подписки `ConfigureQueues(endpoint, consumer, error)` задаёт свойства
+входной очереди и очереди ошибок отдельно. Укажите её после регистрации endpoint.
+`Exchange(name, type, durable, autoDelete)` задаёт свойства exchange.
+Режим `ValidateOnly` проверяет ожидаемые параметры через Management API.
+
+Для нового приложения используйте раздельную регистрацию и типы подключения.
+[Раздельное подключение и соглашения](../SeedWork.Messaging/README.md#раздельное-подключение).
 
 <a id="setup"></a>
 ## Установка и локальный запуск
@@ -131,22 +137,25 @@ using SeedWork.Messaging;
 using SeedWork.Messaging.RabbitMQ;
 
 var builder = Host.CreateApplicationBuilder(args);
-builder.Services.AddSeedWorkMessaging(bus => bus.AddRabbitMq("rabbit", rabbit => rabbit
+builder.Services.AddMessagingConnections(bus => bus.AddRabbitMq<OrdersBroker>(rabbit => rabbit
     .Configure(options =>
     {
         options.Connection = new RabbitMqUriConnectionSettings(new Uri("amqp://guest:guest@localhost:5673/"));
         options.Topology = TopologyMode.CreateMissing;
         options.ConsumerDefaults.ExchangeType = RabbitMqExchangeType.Topic;
         options.ConsumerDefaults.Retry.MaxRetries = 2;
-    })
+    })));
+
+builder.Services.AddMessageConsumers(bus => bus.Connection<OrdersBroker, RabbitMqBuilder>()
     .Exchange("orders.v1")
     .Consume<OrderCreated, OrderConsumer>(
         endpoint: "billing-orders", queue: "billing.orders.v1", exchange: "orders.v1",
-        bindingKey: "orders.created")));
+        bindingKey: "orders.created"));
 
 using var host = builder.Build();
 await host.RunAsync();
 
+public sealed class OrdersBroker : IMessagingConnection;
 public sealed record OrderCreated(Guid Id, decimal Amount);
 
 public sealed class OrderConsumer(ILogger<OrderConsumer> logger) : IConsumer<OrderCreated>
@@ -188,14 +197,16 @@ using SeedWork.Messaging;
 using SeedWork.Messaging.RabbitMQ;
 
 var builder = Host.CreateApplicationBuilder(args);
-builder.Services.AddSeedWorkMessaging(bus => bus.AddRabbitMq("rabbit", rabbit => rabbit
+builder.Services.AddMessagingConnections(bus => bus.AddRabbitMq<OrdersBroker>(rabbit => rabbit
     .Configure(options =>
     {
         options.Connection = new RabbitMqUriConnectionSettings(new Uri("amqp://guest:guest@localhost:5673/"));
         options.Topology = TopologyMode.CreateMissing;
-    })
+    })));
+
+builder.Services.AddMessagePublishing(bus => bus.Connection<OrdersBroker, RabbitMqBuilder>()
     .Exchange("orders.v1")
-    .Publish<OrderCreated>("orders-created", "orders.v1", routingKey: "orders.created")));
+    .Publish<OrderCreated>("orders-created", "orders.v1", routingKey: "orders.created"));
 
 using var host = builder.Build();
 await host.StartAsync();
@@ -209,6 +220,7 @@ finally
     await host.StopAsync();
 }
 
+public sealed class OrdersBroker : IMessagingConnection;
 public sealed record OrderCreated(Guid Id, decimal Amount);
 ```
 
@@ -309,9 +321,9 @@ public sealed class OrderConsumerConfiguration
 <a id="assemblies"></a>
 ## 6. Передача Assembly и нескольких сборок
 
-Метод принимает объект Assembly. Например, до AddSeedWorkMessaging получите
-`var consumerAssembly = typeof(OrderConsumer).Assembly;`, затем внутри AddRabbitMq
-после Configure вызовите:
+Метод принимает объект Assembly. Получите сборку через
+`typeof(OrderConsumer).Assembly` и передайте её в builder подключения внутри
+`AddMessageConsumers`:
 
 ```csharp
 rabbit.AddConsumersFromAssembly(consumerAssembly);
@@ -369,7 +381,7 @@ public sealed class OrderEventsConsumer(ILogger<OrderEventsConsumer> logger)
 
 ### Вариант 1: ручная регистрация
 
-Внутри `AddRabbitMq` замените цепочку из первого примера на следующую. Для созданных
+Внутри `AddMessageConsumers` замените цепочку из первого примера на следующую. Для созданных
 заказов разрешены два повтора, для отменённых повторов нет. Отдельные очереди сохраняют
 независимую обработку и создают отдельные очереди ошибок с суффиксом `_error`.
 
@@ -424,7 +436,7 @@ public sealed class CancelledConfiguration
 
 ### Маршруты издателя для двух типов
 
-В отдельном издателе замените цепочку регистрации внутри `AddRabbitMq` на следующую.
+В отдельном издателе замените цепочку регистрации внутри `AddMessagePublishing` на следующую.
 Контракт `OrderCancelled` должен быть доступен проекту издателя или объявлен там
 в совместимой с JSON форме:
 
@@ -598,43 +610,13 @@ AMQP declarations и также отклоняет несовместимые р
 <a id="connections"></a>
 ## 14. Несколько подключений и Kafka в одной шине
 
-Замените целиком единственный вызов AddSeedWorkMessaging. Для Kafka добавьте ссылку
-на `src/SeedWork.Messaging.Kafka/SeedWork.Messaging.Kafka.csproj` через `dotnet add <проект> reference <путь>`
-и `using SeedWork.Messaging.Kafka;`. Пример — регистрация
-маршрутов издателя; очереди RabbitMQ предварительно создают получатели.
-
-```csharp
-builder.Services.AddSeedWorkMessaging(bus =>
-{
-    bus.AddRabbitMq("sales-rabbit", rabbit => rabbit
-        .Configure(o => { o.Connection = new RabbitMqFieldsConnectionSettings
-        {
-            HostName = builder.Configuration["SalesRabbit:HostName"]!,
-            UserName = builder.Configuration["SalesRabbit:UserName"]!,
-            Password = builder.Configuration["SalesRabbit:Password"]!
-        }; o.Topology = TopologyMode.CreateMissing; })
-        .Exchange("orders.v1")
-        .Publish<OrderCreated>("sales-orders", "orders.v1", "orders.created"));
-    bus.AddRabbitMq("audit-rabbit", rabbit => rabbit
-        .Configure(o => { o.Connection = new RabbitMqFieldsConnectionSettings
-        {
-            HostName = builder.Configuration["AuditRabbit:HostName"]!,
-            UserName = builder.Configuration["AuditRabbit:UserName"]!,
-            Password = builder.Configuration["AuditRabbit:Password"]!
-        }; o.Topology = TopologyMode.CreateMissing; })
-        .Exchange("orders.v1")
-        .Publish<OrderCreated>("audit-orders", "orders.v1", "orders.created"));
-    bus.AddKafka("analytics-kafka", kafka => kafka
-        .Configure(o => { o.Connection = new KafkaConnectionSettings { BootstrapServers = builder.Configuration["Kafka:BootstrapServers"]! }; o.Topology = TopologyMode.CreateMissing; })
-        .Topic("orders.v1", 2, 1)
-        .Publish<OrderCreated>("analytics-orders", "orders.v1"));
-});
-```
-
-Задайте адреса и учётные данные SalesRabbit и AuditRabbit отдельно, а также
-`Kafka:BootstrapServers`. Один PublishAsync отправляет
-в один маршрут. Для двух назначений нужны два вызова; общей транзакции между ними нет.
-AddSeedWorkMessaging вызывается один раз на IServiceCollection.
+В [готовом примере издателя](../../samples/Messaging/Publisher/Program.cs)
+два подключения с разными маркерами зарегистрированы в одном вызове
+`AddMessagingConnections`. В отдельном вызове `AddMessagePublishing` каждое
+подключение получает свой именованный маршрут для того же типа сообщения.
+Передайте имя маршрута в `PublishAsync`. Для отправки через оба подключения
+вызовите метод дважды. Получатель RabbitMQ предварительно создаёт свою очередь
+и привязку.
 
 <a id="telemetry"></a>
 ## 15. Логи, трассы и метрики

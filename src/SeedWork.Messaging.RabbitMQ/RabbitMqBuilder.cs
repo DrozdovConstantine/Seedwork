@@ -20,6 +20,20 @@ public sealed class RabbitMqOptions
     public TimeSpan ReconnectInterval { get; set; } = TimeSpan.FromSeconds(5);
     /// <summary>Значения по умолчанию для потребителей этого подключения.</summary>
     public RabbitMqConsumerDefaults ConsumerDefaults { get; } = new();
+    /// <summary>Параметры объявляемых очередей; по умолчанию используются устойчивые quorum queues.</summary>
+    public RabbitMqQueueTopology QueueTopology { get; } = new();
+}
+
+/// <summary>Настройки очередей подключения RabbitMQ.</summary>
+public sealed class RabbitMqQueueTopology
+{
+    public bool Durable { get; set; } = true;
+    public bool Exclusive { get; set; }
+    public bool AutoDelete { get; set; }
+    public string QueueType { get; set; } = "quorum";
+    public bool SingleActiveConsumer { get; set; } = true;
+    public int? DeliveryLimit { get; set; } = -1;
+    internal RabbitMqQueueTopology Copy() => (RabbitMqQueueTopology)MemberwiseClone();
 }
 
 /// <summary>Общие настройки потребителей одного подключения RabbitMQ.</summary>
@@ -43,11 +57,14 @@ public sealed class RabbitMqBuilder
     internal Dictionary<string, string> Exchanges { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, RabbitRoute> Routes { get; } = new(StringComparer.Ordinal);
     internal List<RabbitEndpoint> Endpoints { get; } = [];
+    internal Dictionary<string, (RabbitMqQueueTopology Consumer, RabbitMqQueueTopology Error)> QueueOverrides { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, (bool Durable, bool AutoDelete)> ExchangeOverrides { get; } = new(StringComparer.Ordinal);
     private readonly List<RabbitMqConsumerOptions> _consumerTopology = [];
     private readonly MessagingBuilder _messaging;
     private readonly string _name;
     private readonly HashSet<(Type Consumer, Type Message)> _registeredConsumers = [];
     private readonly HashSet<(Type Consumer, Type Message)> _scannedConsumers = [];
+    private readonly HashSet<(Type Consumer, Type Message)> _conventionConsumers = [];
     internal RabbitMqBuilder(MessagingBuilder messaging, string name) => (_messaging, _name) = (messaging, name);
 
     /// <summary>Задаёт параметры соединения, проверки топологии и восстановления.</summary>
@@ -69,12 +86,89 @@ public sealed class RabbitMqBuilder
         return this;
     }
 
+    /// <summary>Задаёт тип и параметры отдельного exchange.</summary>
+    public RabbitMqBuilder Exchange(string name, RabbitMqExchangeType type, bool durable, bool autoDelete)
+    {
+        Exchange(name, type);
+        if (!ExchangeOverrides.TryAdd(name, (durable, autoDelete)) && ExchangeOverrides[name] != (durable, autoDelete))
+            throw new ArgumentException($"Conflicting options for exchange '{name}'.");
+        return this;
+    }
+
+    /// <summary>Переопределяет настройки входной очереди и очереди ошибок подписки.</summary>
+    public RabbitMqBuilder ConfigureQueues(string endpoint, Action<RabbitMqQueueTopology> consumer, Action<RabbitMqQueueTopology> error)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpoint);
+        ArgumentNullException.ThrowIfNull(consumer);
+        ArgumentNullException.ThrowIfNull(error);
+        var input = Options.QueueTopology.Copy();
+        var failure = Options.QueueTopology.Copy();
+        failure.SingleActiveConsumer = false;
+        failure.DeliveryLimit = null;
+        consumer(input);
+        error(failure);
+        if (!QueueOverrides.TryAdd(endpoint, (input, failure))) throw new ArgumentException($"Duplicate queue options for '{endpoint}'.");
+        return this;
+    }
+
+    internal (RabbitMqQueueTopology Consumer, RabbitMqQueueTopology Error) GetQueueOptions(string endpoint)
+    {
+        if (QueueOverrides.TryGetValue(endpoint, out var result)) return result;
+        var error = Options.QueueTopology.Copy();
+        error.SingleActiveConsumer = false;
+        error.DeliveryLimit = null;
+        return (Options.QueueTopology, error);
+    }
+
     /// <summary>Связывает маршрут с exchange и routing key; ключ отдельной публикации может переопределить routing key.</summary>
     public RabbitMqBuilder Publish<T>(string route, string exchange, string routingKey = "") where T : class
     {
+        _messaging.EnsureRegistrationPhase(false);
         _messaging.AddRoute<T>(route, _name, route);
         Routes.Add(route, new(exchange, routingKey));
         return this;
+    }
+
+    /// <summary>Публикация по соглашению: exchange и маршрут определяются именем контракта.</summary>
+    public RabbitMqBuilder Publish<T>() where T : class
+    {
+        _messaging.EnsureRegistrationPhase(false);
+        var name = ConsumerDiscovery.ContractName(typeof(T));
+        ValidateConventionName(name);
+        Exchange(name);
+        return Publish<T>($"{_name}/{name}", name, name);
+    }
+
+    /// <summary>Регистрирует обработчики по соглашению, формируя очередь по ID сервиса и типу обработчика.</summary>
+    [RequiresUnreferencedCode("Consumer scanning requires untrimmed types.")]
+    [RequiresDynamicCode("Consumer scanning closes generic methods at runtime.")]
+    public RabbitMqBuilder AddConsumersByConvention(Assembly assembly, string serviceId, Func<Type, bool>? consumerFilter = null)
+    {
+        _messaging.EnsureRegistrationPhase(true);
+        ArgumentNullException.ThrowIfNull(assembly);
+        ConsumerDiscovery.ValidateServiceId(serviceId);
+        foreach (var registration in ConsumerDiscovery.FindConsumers(assembly))
+        {
+            if (consumerFilter is not null && !consumerFilter(registration.Consumer)) continue;
+            var pair = (registration.Consumer, registration.Message);
+            if (_registeredConsumers.Contains(pair))
+                throw new InvalidOperationException($"Consumer '{pair.Consumer.FullName}' for '{pair.Message.FullName}' is already registered.");
+            var exchange = ConsumerDiscovery.ContractName(registration.Message);
+            var consumerName = registration.Consumer.FullName!;
+            var queue = $"{serviceId}.{consumerName.Length}.{consumerName}.{exchange}";
+            ValidateConventionName(exchange);
+            ValidateConventionName(queue + "_error");
+            Exchange(exchange);
+            ConsumerDiscovery.Register(this, registration, $"{_name}/{queue}", queue, exchange, exchange, null, null);
+            _conventionConsumers.Add(pair);
+        }
+        return this;
+    }
+
+    private static void ValidateConventionName(string name)
+    {
+        if (name.StartsWith("amq.", StringComparison.OrdinalIgnoreCase) || System.Text.Encoding.UTF8.GetByteCount(name) > 255)
+            throw new InvalidOperationException($"RabbitMQ topology name '{name}' is reserved or exceeds 255 UTF-8 bytes; configure the subscription explicitly.");
     }
 
     /// <summary>Описывает последовательную обработку очереди, binding, повторы и отдельную очередь ошибок.</summary>
@@ -86,8 +180,9 @@ public sealed class RabbitMqBuilder
         string bindingKey = "#", Action<RetryOptions>? configureRetry = null, string? errorQueue = null)
         where T : class where TConsumer : class, IConsumer<T>
     {
+        _messaging.EnsureRegistrationPhase(true);
         ArgumentException.ThrowIfNullOrWhiteSpace(queue);
-        if (_scannedConsumers.Contains((typeof(TConsumer), typeof(T))))
+        if (_scannedConsumers.Contains((typeof(TConsumer), typeof(T))) || _conventionConsumers.Contains((typeof(TConsumer), typeof(T))))
             throw new InvalidOperationException($"Consumer '{typeof(TConsumer).FullName}' for message '{typeof(T).FullName}' is already registered by scanning on '{_name}'.");
         _messaging.AddConsumer<T, TConsumer>(endpoint);
         var retry = ConsumerDiscovery.CloneRetry(Options.ConsumerDefaults.Retry ??
@@ -106,6 +201,7 @@ public sealed class RabbitMqBuilder
     [RequiresDynamicCode("Consumer scanning closes generic registration methods at runtime. Use explicit Consume registration for NativeAOT.")]
     public RabbitMqBuilder AddConsumersFromAssembly(Assembly assembly)
     {
+        _messaging.EnsureRegistrationPhase(true);
         ArgumentNullException.ThrowIfNull(assembly);
         var registrations = ConsumerDiscovery.Find(assembly, typeof(RabbitMqConsumerConfiguration<,>));
         foreach (var registration in registrations)
@@ -153,6 +249,8 @@ public sealed class RabbitMqBuilder
             throw new ArgumentException("ValidateOnly requires ManagementUri to inspect queue arguments, exchanges and bindings without changing them.");
         if (Routes.Values.Any(r => !Exchanges.ContainsKey(r.Exchange)) || Endpoints.Any(e => !Exchanges.ContainsKey(e.Exchange)))
             throw new ArgumentException("Declare every exchange with Exchange(...).");
+        if (QueueOverrides.Keys.Any(name => !Endpoints.Any(e => e.Name == name)))
+            throw new ArgumentException("Queue options reference an unknown endpoint.");
         var queues = Endpoints.SelectMany(e => new[] { e.Queue, e.ErrorQueue }).ToArray();
         if (queues.Any(string.IsNullOrWhiteSpace) || queues.Distinct(StringComparer.Ordinal).Count() != queues.Length)
             throw new ArgumentException("Consumer and error queues must be distinct within a connection.");
@@ -161,14 +259,19 @@ public sealed class RabbitMqBuilder
 
 public static class RabbitMqRegistrationExtensions
 {
-    /// <summary>Добавляет именованный адаптер RabbitMQ; маршруты могут сосуществовать с другими подключениями шины.</summary>
-    public static MessagingBuilder AddRabbitMq(this MessagingBuilder messaging, string name, Action<RabbitMqBuilder> configure)
+    /// <summary>Добавляет подключение, идентифицируемое типом маркера.</summary>
+    public static MessagingBuilder AddRabbitMq<TConnection>(this MessagingBuilder messaging, Action<RabbitMqBuilder> configure)
+        where TConnection : IMessagingConnection
     {
+        var name = typeof(TConnection).AssemblyQualifiedName!;
         var builder = new RabbitMqBuilder(messaging, name);
         configure(builder);
-        builder.Validate();
-        messaging.AddConnection(name, sp => new RabbitMqTransport(name, builder,
-            sp.GetRequiredService<ConsumerDispatcher>(), sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RabbitMqTransport>>()));
+        messaging.AddTypedConnection<TConnection>(builder);
+        messaging.AddConnection(name, sp =>
+        {
+            return new RabbitMqTransport(name, builder, sp.GetRequiredService<ConsumerDispatcher>(),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RabbitMqTransport>>());
+        });
         return messaging;
     }
 }

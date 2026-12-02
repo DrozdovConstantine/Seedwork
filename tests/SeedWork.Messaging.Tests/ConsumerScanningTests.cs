@@ -38,7 +38,7 @@ public sealed class ConsumerScanningTests
         var consumer = fixture.Consumer(typeof(NoopConsumer));
         fixture.Configuration(kafka, consumer, typeof(Message), options =>
         {
-            Assert.Equal((kafka ? "kafka" : "rabbit") + "/" + consumer.FullName + "/" + typeof(Message).FullName,
+            Assert.Equal((kafka ? typeof(KafkaConnectionMarker) : typeof(RabbitConnectionMarker)).AssemblyQualifiedName + "/" + consumer.FullName + "/" + typeof(Message).FullName,
                 options is KafkaConsumerOptions k ? k.Endpoint : ((RabbitMqConsumerOptions)options).Endpoint);
             var retry = options is KafkaConsumerOptions kafkaOptions ? kafkaOptions.Retry : ((RabbitMqConsumerOptions)options).Retry;
             Assert.Equal(0, retry.MaxRetries);
@@ -52,7 +52,7 @@ public sealed class ConsumerScanningTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void TransportDefaults_AreCopiedBeforeConsumerConfiguration(bool kafka)
+    public async Task TransportDefaults_AreCopiedBeforeConsumerConfiguration(bool kafka)
     {
         var fixture = new Fixture();
         var first = fixture.Consumer(typeof(NoopConsumer));
@@ -108,9 +108,10 @@ public sealed class ConsumerScanningTests
         var defaults = RetryOptions.NoRetry();
         defaults.MaxRetries = 2;
         defaults.Handle.Add(typeof(InvalidOperationException));
-        new ServiceCollection().AddSeedWorkMessaging(b =>
+        var services = new ServiceCollection();
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k =>
+            if (kafka) ConfigureKafka(b, k =>
             {
                 k.Configure(o =>
                 {
@@ -121,7 +122,7 @@ public sealed class ConsumerScanningTests
                 Scan(k, fixture.Marker);
                 captured = k;
             });
-            else b.AddRabbitMq("r", r =>
+            else ConfigureRabbit(b, r =>
             {
                 r.Configure(o =>
                 {
@@ -135,6 +136,7 @@ public sealed class ConsumerScanningTests
             });
         });
 
+        await ValidateTopology(services);
         Assert.NotSame(defaults, firstRetry);
         Assert.NotSame(defaults, secondRetry);
         Assert.NotSame(firstRetry, secondRetry);
@@ -166,9 +168,9 @@ public sealed class ConsumerScanningTests
         var overridden = fixture.Consumer(typeof(FailingConsumer));
         var services = new ServiceCollection();
         object? captured = null;
-        services.AddSeedWorkMessaging(b =>
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k =>
+            if (kafka) ConfigureKafka(b, k =>
             {
                 k.Configure(o =>
                 {
@@ -183,7 +185,7 @@ public sealed class ConsumerScanningTests
                     ["second", "events", "other", (Action<RetryOptions>)(retry => retry.MaxRetries = 0)]);
                 captured = k;
             });
-            else b.AddRabbitMq("r", r =>
+            else ConfigureRabbit(b, r =>
             {
                 r.Configure(o =>
                 {
@@ -227,10 +229,10 @@ public sealed class ConsumerScanningTests
         Configure(fixture, false, consumer);
         Configure(fixture, true, consumer);
         var services = new ServiceCollection();
-        services.AddSeedWorkMessaging(b =>
+        RegisterConsumers(services, null, b =>
         {
-            b.AddRabbitMq("rabbit", r => { Prepare(r); Scan(r, fixture.Marker); });
-            b.AddKafka("kafka", k => { Prepare(k); Scan(k, fixture.Marker); });
+            ConfigureRabbit(b, r => { Prepare(r); Scan(r, fixture.Marker); });
+            ConfigureKafka(b, k => { Prepare(k); Scan(k, fixture.Marker); });
         });
         Assert.Single(services, s => s.ServiceType == consumer);
         Assert.Equal(2, services.Count(s => s.ServiceType == typeof(IMessageTransport)));
@@ -341,7 +343,7 @@ public sealed class ConsumerScanningTests
         var fixture = new Fixture();
         var consumer = fixture.Consumer(typeof(NoopConsumer));
         Configure(fixture, kafka, consumer);
-        Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddSeedWorkMessaging(b =>
+        Assert.Throws<InvalidOperationException>(() => RegisterConsumers(new ServiceCollection(), kafka, b =>
         {
             void RegisterPair(object builder)
             {
@@ -349,8 +351,8 @@ public sealed class ConsumerScanningTests
                     if (step == "scan") Scan(builder, fixture.Marker);
                     else Manual(builder, consumer);
             }
-            if (kafka) b.AddKafka("kafka", k => { Prepare(k); RegisterPair(k); });
-            else b.AddRabbitMq("rabbit", r => { Prepare(r); RegisterPair(r); });
+            if (kafka) ConfigureKafka(b, k => { Prepare(k); RegisterPair(k); });
+            else ConfigureRabbit(b, r => { Prepare(r); RegisterPair(r); });
         }));
     }
 
@@ -386,7 +388,7 @@ public sealed class ConsumerScanningTests
     [InlineData(true, true, false)]
     [InlineData(true, false, true)]
     [InlineData(true, true, true)]
-    public void SharedTopology_IsOrderIndependent(bool kafka, bool manualFirst, bool conflict)
+    public async Task SharedTopology_IsOrderIndependent(bool kafka, bool manualFirst, bool conflict)
     {
         var fixture = new Fixture();
         foreach (var group in new[] { "orders", "other" })
@@ -398,16 +400,17 @@ public sealed class ConsumerScanningTests
                 else { var r = (RabbitMqConsumerOptions)o; r.Exchange = "events"; r.Queue = group; r.ExchangeType = RabbitMqExchangeType.Direct; }
             });
         }
-        void RegisterTopology() => new ServiceCollection().AddSeedWorkMessaging(b =>
+        var services = new ServiceCollection();
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k =>
+            if (kafka) ConfigureKafka(b, k =>
             {
                 k.Configure(o => o.Connection = KafkaConnection());
                 if (manualFirst) k.Topic("events", conflict ? 3 : 2, 1);
                 Scan(k, fixture.Marker);
                 if (!manualFirst) k.Topic("events", conflict ? 3 : 2, 1);
             });
-            else b.AddRabbitMq("r", r =>
+            else ConfigureRabbit(b, r =>
             {
                 r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; });
                 if (manualFirst) r.Exchange("events", conflict ? RabbitMqExchangeType.Fanout : RabbitMqExchangeType.Direct);
@@ -415,15 +418,15 @@ public sealed class ConsumerScanningTests
                 if (!manualFirst) r.Exchange("events", conflict ? RabbitMqExchangeType.Fanout : RabbitMqExchangeType.Direct);
             });
         });
-        if (conflict) Assert.Throws<ArgumentException>(RegisterTopology);
-        else RegisterTopology();
+        if (conflict) await Assert.ThrowsAsync<ArgumentException>(() => ValidateTopology(services));
+        else await ValidateTopology(services);
     }
 
     [Theory]
     [InlineData(0, 0)]
     [InlineData(2, 0)]
     [InlineData(-1, 1)]
-    public void Kafka_MissingOrInvalidTopology_IsRejected(int partitions, short replicas)
+    public async Task Kafka_MissingOrInvalidTopology_IsRejected(int partitions, short replicas)
     {
         var fixture = new Fixture();
         var consumer = fixture.Consumer(typeof(NoopConsumer));
@@ -432,7 +435,8 @@ public sealed class ConsumerScanningTests
             var k = (KafkaConsumerOptions)o;
             k.Topic = "events"; k.Group = "orders"; k.Partitions = partitions; k.ReplicationFactor = replicas;
         });
-        Assert.Throws<ArgumentException>(() => Register(true, fixture, declareTopology: false));
+        var services = Register(true, fixture, declareTopology: false);
+        await Assert.ThrowsAsync<ArgumentException>(() => ValidateTopology(services));
     }
 
     [Theory]
@@ -440,17 +444,17 @@ public sealed class ConsumerScanningTests
     [InlineData(true)]
     public void NullAssembly_IsRejected(bool kafka)
     {
-        Assert.Throws<ArgumentNullException>(() => new ServiceCollection().AddSeedWorkMessaging(b =>
+        Assert.Throws<ArgumentNullException>(() => RegisterConsumers(new ServiceCollection(), kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k => k.AddConsumersFromAssembly(null!));
-            else b.AddRabbitMq("r", r => r.AddConsumersFromAssembly(null!));
+            if (kafka) ConfigureKafka(b, k => k.AddConsumersFromAssembly(null!));
+            else ConfigureRabbit(b, r => r.AddConsumersFromAssembly(null!));
         }));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Configuration_CanSetEverySubscriptionAndTopologyField(bool kafka)
+    public async Task Configuration_CanSetEverySubscriptionAndTopologyField(bool kafka)
     {
         var fixture = new Fixture();
         var consumer = fixture.Consumer(typeof(NoopConsumer));
@@ -460,11 +464,13 @@ public sealed class ConsumerScanningTests
             else { var r = (RabbitMqConsumerOptions)o; r.Endpoint = "new"; r.Queue = "new"; r.Exchange = "new"; r.ExchangeType = RabbitMqExchangeType.Direct; r.BindingKey = "new.key"; r.ErrorQueue = "new.error"; }
         });
         object? captured = null;
-        new ServiceCollection().AddSeedWorkMessaging(b =>
+        var services = new ServiceCollection();
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k => { k.Configure(o => o.Connection = KafkaConnection()); Scan(k, fixture.Marker); captured = k; });
-            else b.AddRabbitMq("r", r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }); Scan(r, fixture.Marker); captured = r; });
+            if (kafka) ConfigureKafka(b, k => { k.Configure(o => o.Connection = KafkaConnection()); Scan(k, fixture.Marker); captured = k; });
+            else ConfigureRabbit(b, r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }); Scan(r, fixture.Marker); captured = r; });
         });
+        await ValidateTopology(services);
         object Property(object target, string name) => target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(target)!;
         var endpoint = Assert.Single(((System.Collections.IEnumerable)Property(captured!, "Endpoints")).Cast<object>());
         Assert.Equal("new", Property(endpoint, "Name"));
@@ -549,17 +555,19 @@ public sealed class ConsumerScanningTests
     [InlineData(RabbitMqExchangeType.Topic, "topic")]
     [InlineData(RabbitMqExchangeType.Direct, "direct")]
     [InlineData(RabbitMqExchangeType.Fanout, "fanout")]
-    public void ExchangeEnum_MapsToBrokerType(RabbitMqExchangeType type, string expected)
+    public async Task ExchangeEnum_MapsToBrokerType(RabbitMqExchangeType type, string expected)
     {
         var fixture = new Fixture();
         var consumer = fixture.Consumer(typeof(NoopConsumer));
         fixture.Configuration(false, consumer, typeof(Message), o => { var r = (RabbitMqConsumerOptions)o; r.Queue = "orders"; r.Exchange = "events"; r.ExchangeType = type; });
         RabbitMqBuilder? captured = null;
-        new ServiceCollection().AddSeedWorkMessaging(b => b.AddRabbitMq("r", r =>
+        var services = new ServiceCollection();
+        RegisterConsumers(services, false, b => ConfigureRabbit(b, r =>
         {
             r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; });
             Scan(r, fixture.Marker); captured = r;
         }));
+        await ValidateTopology(services);
         var exchanges = (Dictionary<string, string>)typeof(RabbitMqBuilder).GetProperty("Exchanges", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(captured)!;
         Assert.Equal(expected, exchanges["events"]);
     }
@@ -567,34 +575,43 @@ public sealed class ConsumerScanningTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void DefaultTopic_ConflictsWithExplicitDirect(bool manualFirst)
+    public async Task DefaultTopic_ConflictsWithExplicitDirect(bool manualFirst)
     {
         var fixture = new Fixture();
         var consumer = fixture.Consumer(typeof(NoopConsumer));
         Configure(fixture, false, consumer);
-        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddSeedWorkMessaging(b => b.AddRabbitMq("r", r =>
+        var services = new ServiceCollection();
+        RegisterConsumers(services, false, b => ConfigureRabbit(b, r =>
         {
             r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; });
             if (manualFirst) r.Exchange("events", RabbitMqExchangeType.Direct);
             Scan(r, fixture.Marker);
             if (!manualFirst) r.Exchange("events", RabbitMqExchangeType.Direct);
-        })));
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => ValidateTopology(services));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void UnknownExchangeEnum_IsRejected(bool scan)
+    public async Task UnknownExchangeEnum_IsRejected(bool scan)
     {
         var fixture = new Fixture();
         var consumer = fixture.Consumer(typeof(NoopConsumer));
         fixture.Configuration(false, consumer, typeof(Message), o => { var r = (RabbitMqConsumerOptions)o; r.Queue = "orders"; r.Exchange = "events"; r.ExchangeType = (RabbitMqExchangeType)999; });
-        Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().AddSeedWorkMessaging(b => b.AddRabbitMq("r", r =>
+        var services = new ServiceCollection();
+        void RegisterInvalidExchange() => RegisterConsumers(services, false, b => ConfigureRabbit(b, r =>
         {
             r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; });
             if (scan) Scan(r, fixture.Marker);
             else r.Exchange("events", (RabbitMqExchangeType)999);
-        })));
+        }));
+        if (scan)
+        {
+            RegisterInvalidExchange();
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => ValidateTopology(services));
+        }
+        else Assert.Throws<ArgumentOutOfRangeException>(RegisterInvalidExchange);
     }
 
     public abstract class FailingConsumer : IConsumer<Message>
@@ -608,10 +625,10 @@ public sealed class ConsumerScanningTests
         var services = new ServiceCollection();
         services.AddLogging();
         object? captured = null;
-        services.AddSeedWorkMessaging(b =>
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k => { k.Configure(o => o.Connection = KafkaConnection()).Topic("events", 2, 1); Scan(k, fixture.Marker); captured = k; });
-            else b.AddRabbitMq("r", r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }).Exchange("events"); Scan(r, fixture.Marker); captured = r; });
+            if (kafka) ConfigureKafka(b, k => { k.Configure(o => o.Connection = KafkaConnection()).Topic("events", 2, 1); Scan(k, fixture.Marker); captured = k; });
+            else ConfigureRabbit(b, r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }).Exchange("events"); Scan(r, fixture.Marker); captured = r; });
         });
         var endpoints = (System.Collections.IEnumerable)captured!.GetType().GetProperty("Endpoints", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(captured)!;
         return (services, Assert.Single(endpoints.Cast<object>()));
@@ -622,10 +639,10 @@ public sealed class ConsumerScanningTests
         var services = new ServiceCollection();
         services.AddLogging();
         object? captured = null;
-        services.AddSeedWorkMessaging(b =>
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("k", k => { k.Configure(o => o.Connection = KafkaConnection()).Topic("events", 2, 1); Manual(k, consumer); captured = k; });
-            else b.AddRabbitMq("r", r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }).Exchange("events"); Manual(r, consumer); captured = r; });
+            if (kafka) ConfigureKafka(b, k => { k.Configure(o => o.Connection = KafkaConnection()).Topic("events", 2, 1); Manual(k, consumer); captured = k; });
+            else ConfigureRabbit(b, r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }).Exchange("events"); Manual(r, consumer); captured = r; });
         });
         var endpoints = (System.Collections.IEnumerable)captured!.GetType().GetProperty("Endpoints", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(captured)!;
         return (services, Assert.Single(endpoints.Cast<object>()));
@@ -640,13 +657,38 @@ public sealed class ConsumerScanningTests
     private static ServiceCollection Register(bool kafka, Fixture fixture, string destination = "events", bool declareTopology = true)
     {
         var services = new ServiceCollection();
-        services.AddSeedWorkMessaging(b =>
+        RegisterConsumers(services, kafka, b =>
         {
-            if (kafka) b.AddKafka("kafka", k => { k.Configure(o => o.Connection = KafkaConnection()); if (declareTopology) k.Topic(destination, 2, 1); Scan(k, fixture.Marker); });
-            else b.AddRabbitMq("rabbit", r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }); if (declareTopology) r.Exchange(destination); Scan(r, fixture.Marker); });
+            if (kafka) ConfigureKafka(b, k => { k.Configure(o => o.Connection = KafkaConnection()); if (declareTopology) k.Topic(destination, 2, 1); Scan(k, fixture.Marker); });
+            else ConfigureRabbit(b, r => { r.Configure(o => { o.Connection = RabbitConnection(); o.Topology = TopologyMode.CreateMissing; }); if (declareTopology) r.Exchange(destination); Scan(r, fixture.Marker); });
         });
         return services;
     }
+    private sealed class RabbitConnectionMarker : IMessagingConnection;
+    private sealed class KafkaConnectionMarker : IMessagingConnection;
+
+    private static void RegisterConsumers(IServiceCollection services, bool? kafka, Action<MessagingBuilder> configure)
+    {
+        services.AddMessagingConnections(b =>
+        {
+            if (kafka != true) b.AddRabbitMq<RabbitConnectionMarker>(_ => { });
+            if (kafka != false) b.AddKafka<KafkaConnectionMarker>(_ => { });
+        });
+        services.AddMessageConsumers(configure);
+    }
+
+    private static void ConfigureRabbit(MessagingBuilder builder, Action<RabbitMqBuilder> configure)
+        => configure(builder.Connection<RabbitConnectionMarker, RabbitMqBuilder>());
+
+    private static void ConfigureKafka(MessagingBuilder builder, Action<KafkaBuilder> configure)
+        => configure(builder.Connection<KafkaConnectionMarker, KafkaBuilder>());
+
+    private static async Task ValidateTopology(IServiceCollection services)
+    {
+        await using var provider = services.BuildServiceProvider();
+        Assert.Single(provider.GetServices<IMessageTransport>()).ValidateConfiguration();
+    }
+
     private static RabbitMqUriConnectionSettings RabbitConnection() => new(new Uri("amqp://guest:guest@localhost:5672/"));
     private static KafkaConnectionSettings KafkaConnection() => new() { BootstrapServers = "unused:9092" };
     private static void Prepare(RabbitMqBuilder builder, string destination = "events")

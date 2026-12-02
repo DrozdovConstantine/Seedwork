@@ -1,8 +1,14 @@
 namespace SeedWork.Messaging;
 
+/// <summary>Маркер идентификатора подключения шины.</summary>
+public interface IMessagingConnection;
+
 /// <summary>Публикует сообщения через именованные маршруты независимо от выбранного брокера.</summary>
 public interface IMessagePublisher
 {
+    /// <summary>Публикует сообщение по единственному маршруту его типа.</summary>
+    Task PublishAsync<T>(T message, PublishOptions? options = null,
+        CancellationToken cancellationToken = default) where T : class;
     /// <summary>Отправляет сообщение в один маршрут и ожидает подтверждения брокера.</summary>
     /// <typeparam name="T">Тип контракта, указанный при регистрации маршрута.</typeparam>
     /// <param name="route">Логическое имя маршрута, связывающее тип сообщения с подключением и назначением.</param>

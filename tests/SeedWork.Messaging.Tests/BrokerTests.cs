@@ -223,6 +223,59 @@ public sealed class BrokerTests
     }
 
     [BrokerFact]
+    public async Task RabbitTopology_CreatesAndValidatesDistinctSubscriptionQueueSettings()
+    {
+        await using (var created = BuildRabbit(TopologyMode.CreateMissing))
+        {
+            await created.StartAsync();
+            await created.Publisher.PublishAsync(new Event("ok"));
+            await Until(() => created.State.Received.Count == 1);
+        }
+
+        using var management = ManagementClient();
+        using var inputQueue = JsonDocument.Parse(await management.GetStringAsync("api/queues/%2F/" + _name));
+        using var errorQueue = JsonDocument.Parse(await management.GetStringAsync("api/queues/%2F/" + _name + "_error"));
+        Assert.Equal("classic", inputQueue.RootElement.GetProperty("type").GetString());
+        Assert.Equal("quorum", errorQueue.RootElement.GetProperty("type").GetString());
+
+        await using (var validated = BuildRabbit(TopologyMode.ValidateOnly)) { await validated.StartAsync(); }
+        await using var incompatible = BuildRabbit(TopologyMode.ValidateOnly, useClassicInput: false);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => incompatible.StartAsync());
+        Assert.Contains("Incompatible queue: " + _name, exception.Message);
+
+        Harness BuildRabbit(TopologyMode mode, bool useClassicInput = true)
+        {
+            var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
+            builder.Logging.ClearProviders();
+            var state = new Probe();
+            builder.Services.AddSingleton(state);
+            builder.Services
+                .AddMessagingConnections(bus => bus.AddRabbitMq<RabbitConnectionMarker>(r => r.Configure(options =>
+                {
+                    options.Connection = new RabbitMqUriConnectionSettings(RabbitAddress);
+                    options.ManagementUri = ManagementAddress;
+                    options.Topology = mode;
+                })))
+                .AddMessagePublishing(bus => bus.Connection<RabbitConnectionMarker, RabbitMqBuilder>()
+                    .Exchange(_name, RabbitMqExchangeType.Direct, durable: true, autoDelete: false)
+                    .Publish<Event>("publish", _name, "event"))
+                .AddMessageConsumers(bus => bus.Connection<RabbitConnectionMarker, RabbitMqBuilder>()
+                    .Consume<Event, ProbeConsumer>("receive", _name, _name, "event")
+                    .ConfigureQueues("receive", input =>
+                    {
+                        if (!useClassicInput) return;
+                        input.QueueType = "classic";
+                        input.SingleActiveConsumer = false;
+                        input.DeliveryLimit = null;
+                    }, error => error.QueueType = "quorum"));
+            return new Harness(builder.Build(), state);
+        }
+    }
+
+    private sealed class RabbitConnectionMarker : IMessagingConnection;
+    private sealed class KafkaConnectionMarker : IMessagingConnection;
+
+    [BrokerFact]
     public async Task Topology_ValidationDoesNotCreateMissingResources()
     {
         await using var host = Build(mode: TopologyMode.ValidateOnly);
@@ -231,7 +284,8 @@ public sealed class BrokerTests
         using var response = await http.GetAsync("api/exchanges/%2F/" + _name);
         Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
         var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
-        builder.Services.AddSeedWorkMessaging(b => b.AddKafka("k", k => k
+        builder.Logging.ClearProviders();
+        builder.Services.AddMessagingConnections(b => b.AddKafka<KafkaConnectionMarker>(k => k
             .Configure(o => o.Connection = new KafkaConnectionSettings { BootstrapServers = KafkaAddress }).Topic(_name, 2, 1)));
         await using var kafkaHost = new Harness(builder.Build(), new Probe());
         await Assert.ThrowsAsync<InvalidOperationException>(() => kafkaHost.StartAsync());
@@ -333,9 +387,9 @@ public sealed class BrokerTests
         CurrentScanSettings.Value = scan ? new ScanSettings(_name, noRetry) : null;
         try
         {
-            builder.Services.AddSeedWorkMessaging(b =>
+            builder.Services.AddMessagingConnections(b =>
             {
-                b.AddRabbitMq("rabbit", r =>
+                b.AddRabbitMq<RabbitConnectionMarker>(r =>
                 {
                     r.Configure(o =>
                     {
@@ -344,19 +398,34 @@ public sealed class BrokerTests
                         o.ManagementUri = ManagementAddress;
                         o.Topology = mode;
                         o.ReconnectInterval = reconnect ?? TimeSpan.FromMilliseconds(200);
-                    }).Publish<Event>("rabbit", _name);
+                    });
                     if (!scan) r.Exchange(_name, exchangeType);
-                    if (scan) r.AddConsumersFromAssembly(typeof(ProbeConsumer).Assembly);
-                    else r.Consume<Event, ProbeConsumer>(_name + "-r", _name, _name, configureRetry: noRetry ? null : Retry);
                 });
-                b.AddKafka("kafka", k =>
+                b.AddKafka<KafkaConnectionMarker>(k =>
                 {
-                    k.Configure(o => { o.Connection = new KafkaConnectionSettings { BootstrapServers = KafkaAddress }; o.Topology = mode; })
-                        .Publish<Event>("kafka", _name);
+                    k.Configure(o => { o.Connection = new KafkaConnectionSettings { BootstrapServers = KafkaAddress }; o.Topology = mode; });
                     if (!scan) k.Topic(_name, partitions, 1);
-                    if (scan) k.AddConsumersFromAssembly(typeof(ProbeConsumer).Assembly);
-                    else k.Consume<Event, ProbeConsumer>(_name + "-k", _name, _name, noRetry ? null : Retry);
                 });
+            });
+            builder.Services.AddMessagePublishing(b =>
+            {
+                b.Connection<RabbitConnectionMarker, RabbitMqBuilder>().Publish<Event>("rabbit", _name);
+                b.Connection<KafkaConnectionMarker, KafkaBuilder>().Publish<Event>("kafka", _name);
+            });
+            builder.Services.AddMessageConsumers(b =>
+            {
+                var rabbit = b.Connection<RabbitConnectionMarker, RabbitMqBuilder>();
+                var kafka = b.Connection<KafkaConnectionMarker, KafkaBuilder>();
+                if (scan)
+                {
+                    rabbit.AddConsumersFromAssembly(typeof(ProbeConsumer).Assembly);
+                    kafka.AddConsumersFromAssembly(typeof(ProbeConsumer).Assembly);
+                }
+                else
+                {
+                    rabbit.Consume<Event, ProbeConsumer>(_name + "-r", _name, _name, configureRetry: noRetry ? null : Retry);
+                    kafka.Consume<Event, ProbeConsumer>(_name + "-k", _name, _name, noRetry ? null : Retry);
+                }
             });
         }
         finally { CurrentScanSettings.Value = previous; }

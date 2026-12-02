@@ -21,6 +21,8 @@ public sealed class RabbitMqTransport : IMessageTransport
     private IConnection? _connection;
     private TaskCompletionSource _disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public string Name { get; }
+    public bool IsUsed => _config.Routes.Count != 0 || _config.Endpoints.Count != 0 || _config.Exchanges.Count != 0;
+    public void ValidateConfiguration() => _config.Validate();
 
     internal RabbitMqTransport(string name, RabbitMqBuilder config, ConsumerDispatcher dispatcher, ILogger logger)
         => (Name, _config, _dispatcher, _logger) = (name, config, dispatcher, logger);
@@ -28,6 +30,7 @@ public sealed class RabbitMqTransport : IMessageTransport
     /// <summary>Открывает соединение и подготавливает топологию до запуска подписок.</summary>
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
+        _config.Validate();
         // Соединение и консумеры восстанавливаются единым циклом адаптера, без конкурирующего восстановления клиента.
         var factory = _config.ConnectionFactory!;
         var connection = await factory.CreateConnectionAsync(cancellationToken);

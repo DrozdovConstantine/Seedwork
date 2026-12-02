@@ -9,9 +9,13 @@ internal static class RabbitTopology
 {
     // Отключаем лимит возвратов входной очереди, чтобы недоступная error queue не приводила к удалению сообщения брокером.
     // Single active consumer сохраняет последовательную обработку при нескольких экземплярах сервиса.
-    private static Dictionary<string, object?> QueueArguments(bool consumer) => consumer
-        ? new() { ["x-queue-type"] = "quorum", ["x-single-active-consumer"] = true, ["x-delivery-limit"] = -1 }
-        : new() { ["x-queue-type"] = "quorum" };
+    private static Dictionary<string, object?> QueueArguments(RabbitMqQueueTopology options, bool consumer)
+    {
+        var result = new Dictionary<string, object?> { ["x-queue-type"] = options.QueueType };
+        if (options.SingleActiveConsumer) result["x-single-active-consumer"] = true;
+        if (options.DeliveryLimit is int limit) result["x-delivery-limit"] = limit;
+        return result;
+    }
 
     public static async Task EnsureAsync(IConnection connection, RabbitMqBuilder config, ConnectionFactory factory, CancellationToken ct)
     {
@@ -23,11 +27,17 @@ internal static class RabbitTopology
         // AMQP declarations создают отсутствующие ресурсы и отклоняют несовместимые параметры существующих.
         await using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
         foreach (var (name, type) in config.Exchanges)
-            await channel.ExchangeDeclareAsync(name, type, durable: true, autoDelete: false, cancellationToken: ct);
+        {
+            var exchangeOptions = config.ExchangeOverrides.GetValueOrDefault(name, (true, false));
+            await channel.ExchangeDeclareAsync(name, type, durable: exchangeOptions.Item1, autoDelete: exchangeOptions.Item2, cancellationToken: ct);
+        }
         foreach (var e in config.Endpoints)
         {
-            await channel.QueueDeclareAsync(e.Queue, true, false, false, QueueArguments(true), cancellationToken: ct);
-            await channel.QueueDeclareAsync(e.ErrorQueue, true, false, false, QueueArguments(false), cancellationToken: ct);
+            var queues = config.GetQueueOptions(e.Name);
+            var q = queues.Item1;
+            var error = queues.Item2;
+            await channel.QueueDeclareAsync(e.Queue, q.Durable, q.Exclusive, q.AutoDelete, QueueArguments(q, true), cancellationToken: ct);
+            await channel.QueueDeclareAsync(e.ErrorQueue, error.Durable, error.Exclusive, error.AutoDelete, QueueArguments(error, false), cancellationToken: ct);
             await channel.QueueBindAsync(e.Queue, e.Exchange, e.BindingKey, cancellationToken: ct);
         }
     }
@@ -49,7 +59,8 @@ internal static class RabbitTopology
         {
             using var doc = await Get($"exchanges/{vhost}/{Uri.EscapeDataString(name)}");
             var e = doc.RootElement;
-            if (e.GetProperty("type").GetString() != type || !e.GetProperty("durable").GetBoolean() || e.GetProperty("auto_delete").GetBoolean())
+            var expected = config.ExchangeOverrides.GetValueOrDefault(name, (true, false));
+            if (e.GetProperty("type").GetString() != type || e.GetProperty("durable").GetBoolean() != expected.Item1 || e.GetProperty("auto_delete").GetBoolean() != expected.Item2)
                 throw new InvalidOperationException($"Incompatible exchange: {name}");
         }
         foreach (var endpoint in config.Endpoints)
@@ -59,10 +70,15 @@ internal static class RabbitTopology
                 using var doc = await Get($"queues/{vhost}/{Uri.EscapeDataString(name)}");
                 var q = doc.RootElement;
                 var arguments = q.GetProperty("arguments");
-                if (!q.GetProperty("durable").GetBoolean() || q.GetProperty("auto_delete").GetBoolean() || q.GetProperty("exclusive").GetBoolean() ||
-                    !arguments.TryGetProperty("x-queue-type", out var type) || type.GetString() != "quorum" ||
-                    (consumer && (!arguments.TryGetProperty("x-single-active-consumer", out var sac) || !sac.GetBoolean() ||
-                        !arguments.TryGetProperty("x-delivery-limit", out var limit) || limit.GetInt32() != -1)))
+                var queues = config.GetQueueOptions(endpoint.Name);
+                var expected = consumer ? queues.Item1 : queues.Item2;
+                var actualType = q.TryGetProperty("type", out var topLevelType) ? topLevelType.GetString() :
+                    arguments.TryGetProperty("x-queue-type", out var argumentType) ? argumentType.GetString() : "classic";
+                var actualSingleActive = arguments.TryGetProperty("x-single-active-consumer", out var sac) && sac.GetBoolean();
+                if (q.GetProperty("durable").GetBoolean() != expected.Durable || q.GetProperty("auto_delete").GetBoolean() != expected.AutoDelete || q.GetProperty("exclusive").GetBoolean() != expected.Exclusive ||
+                    actualType != expected.QueueType ||
+                    actualSingleActive != expected.SingleActiveConsumer ||
+                    (expected.DeliveryLimit is int expectedLimit && (!arguments.TryGetProperty("x-delivery-limit", out var limit) || limit.GetInt32() != expectedLimit)))
                     throw new InvalidOperationException($"Incompatible queue: {name}");
             }
             using var bindings = await Get($"bindings/{vhost}/e/{Uri.EscapeDataString(endpoint.Exchange)}/q/{Uri.EscapeDataString(endpoint.Queue)}");

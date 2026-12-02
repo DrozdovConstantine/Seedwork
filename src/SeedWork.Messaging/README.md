@@ -27,15 +27,76 @@ await publisher.PublishAsync("orders", new OrderCreated(Guid.NewGuid()),
     new PublishOptions { Key = "customer-42" }, cancellationToken);
 ```
 
-Маршрут явно связывает тип сообщения с именованным подключением и назначением.
-Один вызов отправляет в один маршрут. Регистрация `AddSeedWorkMessaging` вызывается
-один раз; внутри можно зарегистрировать несколько подключений обоих типов.
-Запускать публикацию после `IHost.StartAsync`. Настройка фиксируется до запуска;
-изменение builder/options после регистрации не поддерживается.
+Маршрут связывает тип сообщения с подключением и назначением. Один вызов
+отправляет сообщение по одному маршруту. Начинайте публикацию после
+`IHost.StartAsync`, когда шина уже подготовила топологию.
+
+## Раздельное подключение
+
+Вызовите `AddMessagingConnections` один раз. Для каждого подключения заведите
+свой тип, реализующий `IMessagingConnection`. Затем вызовите
+`AddMessagePublishing`, `AddMessageConsumers` или оба метода в зависимости
+от роли приложения.
+
+```csharp
+builder.Services.AddMessagingConnections(bus => bus.AddRabbitMq<OrdersBroker>(rabbit =>
+    rabbit.Configure(options =>
+    {
+        options.Connection = new RabbitMqFieldsConnectionSettings
+        {
+            HostName = "localhost", UserName = "guest", Password = "guest"
+        };
+        options.Topology = TopologyMode.CreateMissing;
+    })));
+
+builder.Services.AddMessagePublishing(bus =>
+    bus.Connection<OrdersBroker, RabbitMqBuilder>().Publish<OrderCreated>());
+
+builder.Services.AddMessageConsumers(bus =>
+    bus.Connection<OrdersBroker, RabbitMqBuilder>()
+        .AddConsumersByConvention(typeof(OrderConsumer).Assembly, "billing"));
+
+public sealed class OrdersBroker : IMessagingConnection;
+```
+
+Пример включает обе роли в одном процессе. Издатель вызывает
+`AddMessagingConnections` и `AddMessagePublishing`. Получатель вызывает
+`AddMessagingConnections` и `AddMessageConsumers`. Рабочие программы для
+каждой роли находятся в [примерах запуска](../../samples/Messaging/README.md).
+
+Для Kafka используются `AddKafka<TConnection>` и
+`Connection<TConnection, KafkaBuilder>()`. Тип маркера выбирает подключение
+внутри приложения. Соглашения используют CLR-имена контрактов для адресов брокера.
+Используйте одинаковые имена контрактов у издателя и получателя. Задайте один
+устойчивый ID сервиса для всех его реплик и разные ID для независимых сервисов.
+Переименование контракта или обработчика может изменить адрес подписки.
+
+Закрытые обобщённые типы, например `Envelope<OrderCreated>`, требуют явной
+настройки маршрута или подписки. Если в одной сборке находятся обработчики
+внутренней и внешней шины, передайте `consumerFilter` в
+`AddConsumersByConvention`. Фильтр получает тип обработчика и включает его,
+если возвращает `true`. Обработчики, исключённые фильтром, можно зарегистрировать
+явно.
+
+```csharp
+rabbit.AddConsumersByConvention(typeof(OrderConsumer).Assembly, "billing",
+    consumerFilter: type => type != typeof(ExternalOrderConsumer));
+```
+
+Если для типа задан ровно один маршрут, вызовите `PublishAsync(message)`.
+Когда для типа зарегистрировано несколько маршрутов, передайте имя маршрута.
+Для маршрута по соглашению его возвращает
+`MessagingBuilder.ConventionRoute<TConnection, TMessage>()`.
+
+Для управляемой извне топологии задайте имена и параметры явно. Используйте
+`Exchange` или `Topic` вместе с именованным `Publish`, а для подписок —
+`Consume` или `AddConsumersFromAssembly` внутри `AddMessageConsumers`.
+`ValidateOnly` проверяет уже подготовленную топологию. `CreateMissing`
+создаёт недостающие объекты с заданными параметрами.
 
 ## Автоматическая регистрация консумеров
 
-Внутри `AddRabbitMq` или `AddKafka` вызовите
+Для явных подписок на выбранном подключении вызовите
 `AddConsumersFromAssembly(assembly)` — один вызов для всех подписок
 выбранного транспорта в переданной сборке.
 
@@ -49,8 +110,8 @@ await publisher.PublishAsync("orders", new OrderCreated(Guid.NewGuid()),
 и регистрируются через существующий механизм `Consume`.
 
 Exchanges и topics описываются настройками консумера либо через `Exchange` / `Topic`.
-Совпадающие объявления объединяются, конфликты отклоняются в конце настройки подключения
-независимо от порядка вызовов. Подключения и маршруты публикации настраиваются на уровне шины.
+Совпадающие объявления объединяются. Конфигурация проверяется независимо от порядка
+вызовов. Подключения и маршруты публикации настраиваются на уровне шины.
 Класс с несколькими `IConsumer<T>` может иметь отдельный класс конфигурации для
 каждого контракта. Для одной пары в одном транспорте допускается один класс конфигурации.
 
@@ -80,7 +141,8 @@ NoRetry() каждый раз создаёт отдельный объект. Nu
 Его можно явно задать конфигурацией. Повторное сканирование либо
 сочетание сканирования с ручной регистрацией той же пары в том же подключении
 завершается ошибкой. Разные подключения и транспорты независимы.
-Ошибки загрузки типов, дубли деклараций и неполные настройки обнаруживаются при регистрации.
+Ошибки загрузки типов и дубли подписок обнаруживаются при регистрации. Полнота
+конфигурации и ссылки на ресурсы топологии проверяются при запуске host.
 
 Рефлексия применяется только при настройке; обработка сообщений остаётся типизированной.
 Сканирование не рассчитано на trimming/NativeAOT: необходимые типы могут быть удалены,
